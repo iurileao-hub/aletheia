@@ -1,0 +1,18 @@
+# Demo: a fictional agent's memory checked against recorded API responses.
+memory = "memory"
+state = ".aletheia"
+claims = "claims.toml"
+mode = "fixture"
+
+[transport]
+fixtures = "fixtures/world.json"
+
+[github]
+owner = "mara-bakes"
+
+[model]
+name = "opus"
+effort = "high"
+
+[fix]
+auto = false     # propose only; `aletheia scan --apply` rewrites with a marker

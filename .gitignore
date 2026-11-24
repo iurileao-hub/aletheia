@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.aletheia/
+dist/
+.claude/settings.local.json

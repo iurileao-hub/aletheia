@@ -1,0 +1,9 @@
+{
+  "fly /v1/apps/crumb-staging": {"status": 200, "body": {"id": "crumb-staging", "name": "crumb-staging", "organization": {"slug": "personal"}}},
+  "fly /v1/apps/crumb-staging/machines": {"status": 200, "body": []},
+  "supabase /v1/projects": {"status": 200, "body": [
+    {"id": "qwrtkzpxmnbvcdfg", "name": "crumb-prod", "region": "sa-east-1", "status": "INACTIVE", "organization_id": "org-demo"}
+  ]},
+  "github /repos/mara-bakes/crumb": {"status": 200, "body": {"full_name": "mara-bakes/crumb", "private": false, "visibility": "public", "archived": false, "default_branch": "main"}},
+  "github /repos/mara-bakes/reading-notes": {"status": 200, "body": {"full_name": "mara-bakes/reading-notes", "private": true, "visibility": "private", "archived": true, "default_branch": "main"}}
+}
