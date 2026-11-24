@@ -30,7 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("apply"); a.add_argument("ids", nargs="*")
     p = sub.add_parser("pin"); p.add_argument("id")
     args = ap.parse_args(argv)
-    cfg = engine.load_config(args.config)
+    try:
+        cfg = engine.load_config(args.config)
+    except engine.ConfigError as e:
+        print(f"aletheia: {e}", file=sys.stderr)
+        return 2
 
     if args.cmd == "scan":
         runner = None if args.no_model else claude_runner(cfg.model, cfg.effort)
@@ -65,7 +69,11 @@ def main(argv: list[str] | None = None) -> int:
         if not hit:
             print(f"no claim {args.id} in the last run", file=sys.stderr)
             return 1
-        pin(cfg.pinned, Claim(**hit[0]))
+        try:
+            pin(cfg.pinned, Claim(**hit[0]))
+        except ValueError as e:
+            print(f"cannot pin {args.id}: {e}", file=sys.stderr)
+            return 1
         print(f"pinned {args.id} into {cfg.pinned.name}")
         return 0
     return 2

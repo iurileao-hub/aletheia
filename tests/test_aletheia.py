@@ -1,14 +1,15 @@
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 from aletheia import engine, fix
-from aletheia.checkers import CONFIRMED, CONTRADICTED, UNVERIFIABLE, check
+from aletheia.checkers import CONFIRMED, CONTRADICTED, UNVERIFIABLE, Context, check
 from aletheia.claims import CLAIMS_SCHEMA, Claim
 from aletheia.ledger import Ledger
-from aletheia.transport import FixtureClient, Response
+from aletheia.transport import FixtureClient, NoAccess, Response, make_client, safe_base, seg
 
 DEMO = Path(__file__).resolve().parent.parent / "demo"
 
@@ -26,31 +27,35 @@ EXTRACTED = [
 
 
 class FakeModel:
-    def __init__(self, memory: Path):
-        self.memory, self.calls, self.prompts = memory, 0, []
+    """Reads like a model would: the quote is whatever the file says at that line NOW."""
+
+    def __init__(self, memory: Path, extracted=None, source_prefix=""):
+        self.memory, self.calls = memory, 0
+        self.extracted = EXTRACTED if extracted is None else extracted
+        self.prefix = source_prefix
 
     def __call__(self, prompt, schema):
         self.calls += 1
-        self.prompts.append(prompt)
         if schema is CLAIMS_SCHEMA:
             out = []
-            for src, line, kind, target, exp in EXTRACTED:
+            for src, line, kind, target, exp in self.extracted:
                 if f"===== {src} =====" not in prompt:
                     continue
                 quote = (self.memory / src).read_text().splitlines()[line - 1]
-                out.append({"source": src, "line": line, "quote": quote, "kind": kind,
+                out.append({"source": self.prefix + src, "line": line, "quote": quote, "kind": kind,
                             "target": target, "expected": exp})
             return {"claims": out}
         items = [json.loads(ln) for ln in prompt.splitlines() if ln.startswith("{")]
         return {"rewrites": [{"id": i["id"], "new_line": "REWRITTEN: " + i["observed"][0]} for i in items]}
 
 
-class DemoTest(unittest.TestCase):
+class Demo(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         shutil.copytree(DEMO, self.tmp / "demo", ignore=shutil.ignore_patterns(".aletheia"))
         self.cfg = engine.load_config(self.tmp / "demo" / "aletheia.toml")
         self.model = FakeModel(self.cfg.memory)
+        self.shop = self.cfg.memory / "project_bakery_shop.md"
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -58,132 +63,258 @@ class DemoTest(unittest.TestCase):
     def verdicts(self, run):
         return {(r["claim"]["kind"], r["claim"]["target"]): r["verdict"] for r in run["results"]}
 
+    def open_ids(self):
+        return {i for i, f in Ledger(self.cfg.state / "ledger.jsonl").state().items() if f["status"] == "open"}
+
+
+class DemoTest(Demo):
     def test_acceptance_app_gone_is_not_zero_machines(self):
         """Memory: "on Fly, scaled to zero". World: the app was deleted. The answer must be
-        "the app does not exist", not "it has 0 machines"."""
+        "the app does not exist", proven by the org's app list, not "it has 0 machines"."""
         v = self.verdicts(engine.scan(self.cfg, self.model))
         exists = v[("fly.app.exists", "crumb-api")]
         machines = v[("fly.app.machines", "crumb-api")]
         self.assertEqual(exists["status"], CONTRADICTED)
-        self.assertIn("does not exist", exists["observed"])
+        self.assertIn('does not exist in org "personal"', exists["observed"])
         self.assertEqual(machines["status"], CONTRADICTED)
-        self.assertIn("does not exist", machines["observed"])
         self.assertNotIn("0 machine", machines["observed"])
-        self.assertEqual(exists["evidence"], ["GET /v1/apps/crumb-api → 404"])
+        self.assertEqual(exists["evidence"][0], "GET /v1/apps/crumb-api → 404")
+        self.assertIn("not among them", exists["evidence"][1])
 
     def test_the_whole_demo(self):
         v = self.verdicts(engine.scan(self.cfg, self.model))
-        self.assertEqual(v[("supabase.project.status", "crumb-prod")]["status"], CONTRADICTED)
         self.assertIn("paused (INACTIVE)", v[("supabase.project.status", "crumb-prod")]["observed"])
+        self.assertEqual(v[("supabase.project.status", "crumb-prod")]["status"], CONTRADICTED)
         self.assertEqual(v[("supabase.project.region", "crumb-prod")]["status"], CONFIRMED)
         self.assertEqual(v[("github.repo.visibility", "mara-bakes/crumb")]["status"], CONTRADICTED)
-        # owner filled in from aletheia.toml
         self.assertEqual(v[("github.repo.archived", "mara-bakes/reading-notes")]["status"], CONFIRMED)
         self.assertEqual(v[("fly.app.exists", "crumb-staging")]["status"], CONFIRMED)
 
+    def test_without_a_declared_org_a_fly_404_is_unverifiable(self):
+        self.cfg.context = Context()
+        v = self.verdicts(engine.scan(self.cfg, self.model))
+        self.assertEqual(v[("fly.app.exists", "crumb-api")]["status"], UNVERIFIABLE)
+        self.assertIn("declare [fly] org", v[("fly.app.exists", "crumb-api")]["observed"])
+
     def test_default_proposes_and_does_not_touch_memory(self):
-        before = (self.cfg.memory / "project_bakery_shop.md").read_text()
+        before = self.shop.read_bytes()
         run = engine.scan(self.cfg, self.model)
-        self.assertEqual((self.cfg.memory / "project_bakery_shop.md").read_text(), before)
+        self.assertEqual(self.shop.read_bytes(), before)
         self.assertEqual(run["applied"], [])
-        lines = {p["line"] for p in run["proposals"]}
-        self.assertEqual(lines, {13, 15, 16})                  # one proposal per contradicted line
+        self.assertEqual({p["line"] for p in run["proposals"]}, {13, 15, 16})
         self.assertIn("- The shop API runs on Fly", engine.report(run))
 
+    def test_no_model_no_proposals(self):
+        run = engine.scan(self.cfg, self.model, rewrite=False)
+        self.assertEqual(run["proposals"], [])
+
     def test_apply_rewrites_with_marker_and_keeps_history(self):
+        original = self.shop.read_bytes()
         run = engine.scan(self.cfg, self.model, apply_fixes=True)
-        text = (self.cfg.memory / "project_bakery_shop.md").read_text().splitlines()
-        self.assertTrue(text[12].startswith("REWRITTEN: Fly app \"crumb-api\" does not exist"))
+        text = self.shop.read_text().splitlines()
+        self.assertTrue(text[12].startswith('REWRITTEN: Fly app "crumb-api" does not exist'))
         self.assertIn('<!-- aletheia ', text[12])
         self.assertIn('was "- The shop API runs on Fly', text[12])
-        self.assertIn("GET /v1/apps/crumb-api → 404", text[12])
-        self.assertEqual(text[11], "## Where things run")       # other lines untouched
+        self.assertEqual(text[11], "## Where things run")
         snaps = sorted((self.cfg.state / "history").iterdir())
-        self.assertEqual(len(snaps), 3)                         # one per applied line
-        self.assertEqual(snaps[0].read_text(), (DEMO / "memory/project_bakery_shop.md").read_text())
+        self.assertEqual(len(snaps), 3)
+        self.assertEqual(snaps[0].read_bytes(), original)
         self.assertEqual(len(run["applied"]), 3)
 
     def test_apply_is_compare_and_swap(self):
         engine.scan(self.cfg, self.model)
-        f = self.cfg.memory / "project_bakery_shop.md"
-        f.write_text(f.read_text().replace("scaled to zero", "scaled to one"))   # someone edited
+        self.shop.write_text(self.shop.read_text().replace("scaled to zero", "scaled to one"))
         p = [p for p in fix.load(self.cfg.state / "proposals.json") if p.line == 13][0]
         with self.assertRaises(fix.Refused):
             fix.apply(self.cfg.memory, self.cfg.state / "history", p)
-        self.assertIn("scaled to one", f.read_text())
+        self.assertIn("scaled to one", self.shop.read_text())
 
     def test_extraction_is_cached_by_content(self):
-        first = engine.scan(self.cfg, self.model)
-        self.assertEqual(first["sent_to_model"], 3)
-        second = engine.scan(self.cfg, self.model)
-        self.assertEqual(second["sent_to_model"], 0)
+        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 3)
+        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 0)
         f = self.cfg.memory / "project_reading_notes.md"
         f.write_text(f.read_text() + "\nmore\n")
         self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 1)
 
-    def test_findings_close_on_recheck_or_when_the_claim_is_gone(self):
+    def test_model_answering_with_a_path_prefix_is_not_cached_as_empty(self):
+        run = engine.scan(self.cfg, FakeModel(self.cfg.memory, source_prefix="memory/"))
+        self.assertEqual(len(run["results"]), 8)
+        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 0)
+
+    def test_claims_under_an_unknown_source_are_not_cached_as_empty(self):
+        class Misnamer(FakeModel):
+            def __call__(self, prompt, schema):
+                out = super().__call__(prompt, schema)
+                for c in out.get("claims", []):
+                    c["source"] = "bakery.md"                 # a name that is no file in the batch
+                return out
+        run = engine.scan(self.cfg, Misnamer(self.cfg.memory))
+        self.assertEqual(run["results"], [])
+        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 3)   # all re-read, none cached as "no claims"
+
+    def test_closes_on_recheck(self):
         engine.scan(self.cfg, self.model)
-        led = Ledger(self.cfg.state / "ledger.jsonl")
-        open_ = {i for i, f in led.state().items() if f["status"] == "open"}
-        self.assertEqual(len(open_), 5)
-        world = json.loads(Path(self.cfg.transport["fixtures"]).read_text())
-        world["supabase /v1/projects"]["body"][0]["status"] = "ACTIVE_HEALTHY"   # someone unpaused it
-        Path(self.cfg.transport["fixtures"]).write_text(json.dumps(world))
+        self.assertEqual(len(self.open_ids()), 5)
+        world_f = Path(self.cfg.transport["fixtures"])
+        world = json.loads(world_f.read_text())
+        world["supabase /v1/projects"]["body"][0]["status"] = "ACTIVE_HEALTHY"
+        world_f.write_text(json.dumps(world))
         engine.scan(self.cfg, self.model)
-        st = led.state()
-        sup = [f for f in st.values() if f["claim"]["kind"] == "supabase.project.status"][0]
+        sup = [f for f in Ledger(self.cfg.state / "ledger.jsonl").state().values()
+               if f["claim"]["kind"] == "supabase.project.status"][0]
         self.assertEqual((sup["status"], sup["reason"]), ("closed", "confirmed-on-recheck"))
-        # the memory line about crumb-api is fixed → its claims are gone → closed as such
-        engine.scan(self.cfg, self.model, apply_fixes=True)
-        global EXTRACTED
-        saved = EXTRACTED
-        try:
-            EXTRACTED = [e for e in saved if e[3] != "crumb-api"]
-            engine.scan(self.cfg, self.model)
-        finally:
-            EXTRACTED = saved
-        reasons = {f["claim"]["target"]: f.get("reason") for f in led.state().values()
-                   if f["claim"]["target"] == "crumb-api"}
-        self.assertEqual(set(reasons.values()), {"claim-gone"})
+
+    def test_a_model_skipping_a_claim_does_not_close_it(self):
+        engine.scan(self.cfg, self.model)
+        self.shop.write_text(self.shop.read_text() + "\nunrelated edit\n")   # forces a re-read
+        skip = FakeModel(self.cfg.memory, [e for e in EXTRACTED if e[2] != "supabase.project.status"])
+        engine.scan(self.cfg, skip)
+        self.assertEqual(len(self.open_ids()), 5)
+
+    def test_no_model_run_closes_nothing(self):
+        engine.scan(self.cfg, self.model)
+        run = engine.scan(self.cfg, runner=None)
+        self.assertEqual(run["closed"], 0)
+        self.assertEqual(len(self.open_ids()), 5)
+
+    def test_claim_gone_only_when_the_text_is_gone(self):
+        engine.scan(self.cfg, self.model, apply_fixes=True)      # rewrites lines 13, 15, 16
+        after = FakeModel(self.cfg.memory, [e for e in EXTRACTED if e[3] != "crumb-api"])
+        engine.scan(self.cfg, after)
+        st = Ledger(self.cfg.state / "ledger.jsonl").state()
+        reasons = {f.get("reason") for f in st.values() if f["claim"]["target"] == "crumb-api"}
+        self.assertEqual(reasons, {"claim-gone"})
 
     def test_pinned_claims_need_no_model(self):
-        (self.cfg.pinned).write_text('[[claim]]\nkind = "fly.app.exists"\ntarget = "crumb-api"\nexpected = true\n')
+        self.cfg.pinned.write_text('[[claim]]\nkind = "fly.app.exists"\ntarget = "crumb-api"\nexpected = true\n')
         run = engine.scan(self.cfg, runner=None)
-        self.assertEqual(len(run["results"]), 1)
-        self.assertEqual(run["results"][0]["verdict"]["status"], CONTRADICTED)
-        self.assertEqual(run["proposals"], [])                  # nothing in memory to rewrite
+        self.assertEqual([r["verdict"]["status"] for r in run["results"]], [CONTRADICTED])
+        self.assertEqual(run["proposals"], [])
+
+    def test_pinning_keeps_identity_and_fix(self):
+        engine.scan(self.cfg, self.model)
+        from aletheia.cli import main
+        last = json.loads((self.cfg.state / "last-run.json").read_text())
+        ids = {(r["claim"]["kind"], r["claim"]["target"]): r["claim"]["id"] for r in last["results"]}
+        import contextlib
+        import io
+        for key in (("github.repo.archived", "mara-bakes/reading-notes"), ("fly.app.exists", "crumb-api")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--config", str(self.cfg.root / "aletheia.toml"), "pin", ids[key]]), 0)
+        run = engine.scan(self.cfg, self.model)
+        self.assertEqual(len(run["results"]), 8)                    # no duplicate of the ?/ claim
+        self.assertEqual({p["line"] for p in run["proposals"]}, {13, 15, 16})
+
+    def test_unknown_pinned_kind_is_visible(self):
+        self.cfg.pinned.write_text('[[claim]]\nkind = "fly.app.exist"\ntarget = "x"\nexpected = true\n')
+        run = engine.scan(self.cfg, runner=None)
+        self.assertEqual(run["results"][0]["verdict"]["status"], UNVERIFIABLE)
+
+    def test_missing_config_is_an_error(self):
+        with self.assertRaises(engine.ConfigError):
+            engine.load_config(self.tmp / "nope" / "aletheia.toml")
+
+
+class FixSafetyTest(Demo):
+    def prop(self, **kw):
+        base = dict(id="c-x", source="project_bakery_shop.md", line=13,
+                    old=self.shop.read_text().splitlines()[12], new="fixed line", evidence="GET /x → 404")
+        base.update(kw)
+        return fix.Proposal(**base)
+
+    def apply(self, p):
+        fix.apply(self.cfg.memory, self.cfg.state / "history", p, day="2026-11-24")
+
+    def test_crlf_is_preserved_and_history_is_byte_exact(self):
+        raw = self.shop.read_bytes().replace(b"\n", b"\r\n")
+        self.shop.write_bytes(raw)
+        self.apply(self.prop())
+        out = self.shop.read_bytes()
+        self.assertEqual(out.count(b"\r\n"), raw.count(b"\r\n"))
+        self.assertNotIn(b"\n", out.replace(b"\r\n", b""))
+        self.assertEqual(next((self.cfg.state / "history").iterdir()).read_bytes(), raw)
+
+    def test_path_outside_memory_is_refused(self):
+        victim = self.cfg.memory.parent / "victim.md"      # exactly what "../victim.md" reaches
+        victim.write_text("line one\n")
+        with self.assertRaises(fix.Refused):
+            self.apply(self.prop(source="../victim.md", line=1, old="line one"))
+        self.assertEqual(victim.read_text(), "line one\n")
+
+    def test_frontmatter_line_is_refused(self):
+        with self.assertRaises(fix.Refused):
+            self.apply(self.prop(line=3, old=self.shop.read_text().splitlines()[2]))
+
+    def test_multiline_rewrite_is_refused_and_not_proposed(self):
+        with self.assertRaises(fix.Refused):
+            self.apply(self.prop(new="one\n## injected"))
+        c = {"id": "c-1", "source": "project_bakery_shop.md", "line": 13, "quote": "q"}
+        v = {"observed": "o", "evidence": ["e"]}
+        evil = lambda prompt, schema: {"rewrites": [{"id": "c-1", "new_line": "a\n# b"}]}
+        self.assertEqual(fix.propose([(c, v)], evil), [])
+
+    def test_marker_cannot_close_early(self):
+        line = self.prop(old="has --> inside", new="n", evidence="GET /a--b → 404").marked("d")
+        self.assertEqual(line.count("-->"), 1)
+        self.assertTrue(line.endswith("-->"))
 
 
 class CheckerDisciplineTest(unittest.TestCase):
     def claim(self, kind, target, expected):
         return Claim("m.md", 1, "q", kind, target, expected)
 
-    def test_github_404_without_token_is_unverifiable_not_contradicted(self):
-        class Anon:
-            def get(self, path):
-                return Response(404, {}, "GET", path, authenticated=False)
-        v = check(self.claim("github.repo.exists", "o/r", True), {"github": Anon()})
-        self.assertEqual(v.status, UNVERIFIABLE)
-        self.assertIn("may be private", v.observed)
+    def test_github_404_is_absence_only_for_a_declared_owner(self):
+        c = FixtureClient("github", {"github /repos/o/r": {"status": 404}})
+        claim = self.claim("github.repo.exists", "o/r", True)
+        self.assertEqual(check(claim, {"github": c}).status, UNVERIFIABLE)
+        self.assertEqual(check(claim, {"github": c}, Context(github_full_owners=["O"])).status, CONTRADICTED)
+        anon = FixtureClient("github", {"github /repos/o/r": {"status": 404}}, authenticated=False)
+        self.assertEqual(check(claim, {"github": anon}, Context(github_full_owners=["o"])).status, UNVERIFIABLE)
 
-    def test_github_404_with_token_is_contradicted(self):
-        v = check(self.claim("github.repo.exists", "o/r", True), {"github": FixtureClient("github", {})})
-        self.assertEqual(v.status, CONTRADICTED)
+    def test_fly_404_needs_the_org_listing(self):
+        world = {"fly /v1/apps/a": {"status": 404}}
+        claim = self.claim("fly.app.exists", "a", True)
+        ctx = Context(fly_org="o")
+        self.assertEqual(check(claim, {"fly": FixtureClient("fly", world)}, ctx).status, UNVERIFIABLE)
+        world["fly /v1/apps?org_slug=o"] = {"body": {"apps": [{"name": "a"}]}}
+        self.assertEqual(check(claim, {"fly": FixtureClient("fly", world)}, ctx).status, UNVERIFIABLE)
+        world["fly /v1/apps?org_slug=o"] = {"body": {"apps": []}}
+        self.assertEqual(check(claim, {"fly": FixtureClient("fly", world)}, ctx).status, CONTRADICTED)
+
+    def test_expected_values_are_read_by_shape(self):
+        gone = FixtureClient("fly", {"fly /v1/apps/a": {"status": 404},
+                                     "fly /v1/apps?org_slug=o": {"body": {"apps": []}}})
+        ctx = Context(fly_org="o")
+        self.assertEqual(check(self.claim("fly.app.exists", "a", "false"), {"fly": gone}, ctx).status, CONFIRMED)
+        two = FixtureClient("fly", {"fly /v1/apps/a": {"body": {}}, "fly /v1/apps/a/machines": {"body": [
+            {"state": "started", "region": "GRU"}, {"state": "stopped", "region": "gru"}]}})
+        self.assertEqual(check(self.claim("fly.app.machines", "a", "2"), {"fly": two}).status, CONFIRMED)
+        self.assertEqual(check(self.claim("fly.app.machines", "a", {"started": 0}), {"fly": two}).status, CONTRADICTED)
+        for bad in ({"running": 7}, {}, "many", True):
+            self.assertEqual(check(self.claim("fly.app.machines", "a", bad), {"fly": two}).status, UNVERIFIABLE, bad)
+        self.assertEqual(check(self.claim("fly.app.region", "a", "GRU"), {"fly": two}).status, CONFIRMED)
+        repo = FixtureClient("github", {"github /repos/o/r": {"body": {"visibility": "private"}}})
+        self.assertEqual(check(self.claim("github.repo.visibility", "o/r", "Private"), {"github": repo}).status,
+                         CONFIRMED)
+
+    def test_supabase_display_name_matches_slug(self):
+        sb = FixtureClient("supabase", {"supabase /v1/projects": {"body": [
+            {"id": "ref1", "name": "Crumb Prod", "status": "ACTIVE_HEALTHY", "region": "sa-east-1"}]}})
+        self.assertEqual(check(self.claim("supabase.project.status", "crumb-prod", "active"),
+                               {"supabase": sb}).status, CONFIRMED)
+
+    def test_fixture_without_an_answer_is_no_access(self):
+        v = check(self.claim("fly.app.exists", "a", True), {"fly": FixtureClient("fly", {})})
+        self.assertEqual(v.status, UNVERIFIABLE)
+        self.assertIn("no recorded answer", v.observed)
 
     def test_missing_credentials_are_unverifiable(self):
-        from aletheia.transport import NoAccess
         v = check(self.claim("fly.app.exists", "x", True), {"fly": NoAccess("fly: no FLY_API_TOKEN")})
         self.assertEqual((v.status, v.observed), (UNVERIFIABLE, "fly: no FLY_API_TOKEN"))
 
     def test_region_of_an_app_without_machines_is_unverifiable(self):
         c = FixtureClient("fly", {"fly /v1/apps/a": {"body": {}}, "fly /v1/apps/a/machines": {"body": []}})
         self.assertEqual(check(self.claim("fly.app.region", "a", "gru"), {"fly": c}).status, UNVERIFIABLE)
-
-    def test_machine_counts(self):
-        c = FixtureClient("fly", {"fly /v1/apps/a": {"body": {}}, "fly /v1/apps/a/machines": {"body": [
-            {"state": "started", "region": "gru"}, {"state": "stopped", "region": "gru"}]}})
-        self.assertEqual(check(self.claim("fly.app.machines", "a", {"count": 2}), {"fly": c}).status, CONFIRMED)
-        self.assertEqual(check(self.claim("fly.app.machines", "a", {"started": 0}), {"fly": c}).status, CONTRADICTED)
 
     def test_unknown_owner_is_unverifiable(self):
         v = check(self.claim("github.repo.visibility", "?/r", "private"), {"github": FixtureClient("github", {})})
@@ -194,47 +325,84 @@ class SecurityTest(unittest.TestCase):
     """Targets come from memory text, and memory text can be planted."""
 
     class Recorder:
+        authenticated = True
+
         def __init__(self):
             self.paths = []
 
         def get(self, path):
             self.paths.append(path)
-            return Response(404, {}, "GET", path, authenticated=True)
+            return Response(404, {}, "GET", path)
 
-    def test_planted_fly_target_is_not_requested(self):
+    def test_planted_targets_are_not_requested(self):
         rec = self.Recorder()
-        for bad in ("../../orgs/x", "app?x=1", "app/machines", "APP"):
-            v = check(Claim("m.md", 1, "q", "fly.app.exists", bad, True), {"fly": rec})
+        for kind, bad in [("fly.app.exists", "../../orgs/x"), ("fly.app.exists", "app?x=1"),
+                          ("fly.app.exists", "app/machines"), ("fly.app.exists", "APP"),
+                          ("fly.app.exists", "app\n"), ("github.repo.exists", "o/.."),
+                          ("github.repo.exists", "o/r/../../user"), ("github.repo.exists", "o/r?x=1"),
+                          ("github.repo.exists", "../r"), ("github.repo.exists", "o/r\n")]:
+            v = check(Claim("m.md", 1, "q", kind, bad, True), {"fly": rec, "github": rec})
             self.assertEqual(v.status, UNVERIFIABLE, bad)
         self.assertEqual(rec.paths, [])
 
-    def test_planted_github_target_is_not_requested(self):
-        rec = self.Recorder()
-        for bad in ("o/..", "o/r/../../user", "o/r?x=1", "../r"):
-            v = check(Claim("m.md", 1, "q", "github.repo.exists", bad, True), {"github": rec})
-            self.assertEqual(v.status, UNVERIFIABLE, bad)
-        self.assertEqual(rec.paths, [])
-
-    def test_valid_targets_are_escaped_and_requested(self):
-        rec = self.Recorder()
-        check(Claim("m.md", 1, "q", "github.repo.exists", "o/r.js", True), {"github": rec})
-        check(Claim("m.md", 1, "q", "fly.app.exists", "shop-api", True), {"fly": rec})
-        self.assertEqual(rec.paths, ["/repos/o/r.js", "/v1/apps/shop-api"])
+    def test_segments_are_escaped(self):
+        self.assertEqual(seg("a/b?c#d"), "a%2Fb%3Fc%23d")
 
     def test_token_never_goes_to_a_config_chosen_host(self):
-        import os
-        from aletheia.transport import make_client
+        for bad in ("https://evil.example", "http://api.machines.dev", "https://evil.example/?api.github.com",
+                    "https://api.github.com.evil.example", "https://evil.example\\@api.github.com",
+                    "https://user@api.github.com", "https://api.github.com:8443"):
+            with self.assertRaises(ValueError, msg=bad):
+                safe_base(bad)
         os.environ["FLY_API_TOKEN"] = "secret"
         try:
             with self.assertRaises(ValueError):
                 make_client("fly", "direct", {"fly_base": "https://evil.example"})
             with self.assertRaises(ValueError):
-                make_client("fly", "direct", {"fly_base": "http://api.machines.dev"})
-            with self.assertRaises(ValueError):
                 make_client("fly", "sprite", {"fly_connection": "c", "gateway": "https://evil.example/gw"})
+            with self.assertRaises(ValueError):
+                make_client("fly", "sprite", {"fly_connection": "../../x"})
             self.assertTrue(make_client("fly", "direct", {}).base.startswith("https://api.machines.dev"))
         finally:
             del os.environ["FLY_API_TOKEN"]
+
+    def test_redirects_are_not_followed(self):
+        import http.server
+        import threading
+        hits = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+
+        target = http.server.HTTPServer(("127.0.0.1", 0), Target)
+
+        class Redirect(Target):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/")
+                self.end_headers()
+
+        origin = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        for s in (target, origin):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        try:
+            from aletheia.transport import HttpClient
+            r = HttpClient("fly", f"http://127.0.0.1:{origin.server_port}", {"Authorization": "Bearer s3cret"},
+                           True).get("/v1/apps/a")
+            self.assertEqual(r.status, 302)
+            self.assertEqual(hits, [])
+        finally:
+            target.shutdown()
+            origin.shutdown()
+            target.server_close()
+            origin.server_close()
 
     def test_bad_base_url_makes_provider_unverifiable_not_a_crash(self):
         tmp = Path(tempfile.mkdtemp())
@@ -242,7 +410,6 @@ class SecurityTest(unittest.TestCase):
             (tmp / "memory").mkdir()
             (tmp / "claims.toml").write_text('[[claim]]\nkind = "fly.app.exists"\ntarget = "a"\nexpected = true\n')
             (tmp / "aletheia.toml").write_text('mode = "direct"\n[transport]\nfly_base = "https://evil.example"\n')
-            import os
             os.environ["FLY_API_TOKEN"] = "secret"
             try:
                 run = engine.scan(engine.load_config(tmp / "aletheia.toml"))
@@ -251,6 +418,15 @@ class SecurityTest(unittest.TestCase):
             v = run["results"][0]["verdict"]
             self.assertEqual(v["status"], UNVERIFIABLE)
             self.assertIn("not an official API host", v["observed"])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_malformed_ledger_lines_are_skipped(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            f = tmp / "l.jsonl"
+            f.write_text('null\n[1,2]\n{"id":"x"}\n{"event":"opened","id":"y","ts":"t"}\nnot json\n')
+            self.assertEqual(Ledger(f).state(), {})
         finally:
             shutil.rmtree(tmp)
 

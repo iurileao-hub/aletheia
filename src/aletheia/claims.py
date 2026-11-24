@@ -88,13 +88,19 @@ def numbered(path: Path) -> str:
 
 
 def _from_json(items: list[dict], origin: str = "model") -> list[Claim]:
+    """Unknown kinds are KEPT: the checker reports them as unverifiable, so a typo in a
+    pinned claim shows up instead of vanishing (coverage has to be visible)."""
     out = []
     for c in items:
-        if c.get("kind") not in KINDS:
+        if not isinstance(c, dict) or not c.get("kind") or "target" not in c:
             continue
-        out.append(Claim(source=c["source"], line=int(c.get("line", 0)), quote=c.get("quote", ""),
-                         kind=c["kind"], target=str(c["target"]), expected=c.get("expected"),
-                         origin=origin))
+        try:
+            line = int(c.get("line", 0))
+        except (TypeError, ValueError):
+            line = 0
+        out.append(Claim(source=Path(str(c.get("source", ""))).name, line=line,
+                         quote=str(c.get("quote", "")), kind=str(c["kind"]), target=str(c["target"]),
+                         expected=c.get("expected"), origin=origin))
     return out
 
 
@@ -120,14 +126,17 @@ class Extractor:
     """Model-backed extraction with a cache keyed by each file's content hash: an
     unchanged file is never sent to the model twice."""
 
-    def __init__(self, runner: "Runner", cache_path: Path):
+    def __init__(self, runner: "Runner", cache_path: Path, model_id: str = ""):
         self.runner = runner
         self.cache_path = cache_path
         self.cache: dict[str, list[dict]] = (json.loads(cache_path.read_text())
                                              if cache_path.exists() else {})
+        self.unmatched: list[dict] = []   # claims whose `source` named no file in the batch
+        # A new prompt, vocabulary or model reads differently: the cache must not outlive them.
+        self.reader = hashlib.sha256((PROMPT + json.dumps(KINDS) + model_id).encode()).hexdigest()[:8]
 
     def _key(self, path: Path) -> str:
-        return path.name + ":" + hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        return f"{path.name}:{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}:{self.reader}"
 
     def extract(self, files: list[Path]) -> tuple[list[Claim], int]:
         """Returns (claims, files sent to the model)."""
@@ -135,9 +144,17 @@ class Extractor:
         if todo:
             prompt = PROMPT.format(kinds="\n".join(f"- {k}: {v}" for k, v in KINDS.items()),
                                    files="\n\n".join(numbered(p) for p in todo))
-            got = self.runner(prompt, CLAIMS_SCHEMA).get("claims", [])
+            got = [c for c in self.runner(prompt, CLAIMS_SCHEMA).get("claims", []) if isinstance(c, dict)]
+            names = {p.name for p in todo}
+            for c in got:                      # the model may answer "memory/x.md" for "x.md"
+                c["source"] = Path(str(c.get("source", ""))).name
+            self.unmatched = [c for c in got if c["source"] not in names]
             for p in todo:
-                self.cache[self._key(p)] = [c for c in got if c.get("source") == p.name]
+                mine = [c for c in got if c["source"] == p.name]
+                if mine or not self.unmatched:
+                    self.cache[self._key(p)] = mine
+                # else: claims came back under names we cannot place; do not cache this
+                # file as "no claims", or the misreading would be remembered forever
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             self.cache_path.write_text(json.dumps(self.cache, indent=1, ensure_ascii=False))
         claims = []
@@ -159,6 +176,8 @@ def load_pinned(path: Path) -> list[Claim]:
 
 def pin(path: Path, claim: Claim) -> None:
     """Append a claim to claims.toml (TOML written by hand: stdlib has no writer)."""
+    if claim.expected is None:
+        raise ValueError("cannot pin a claim without an expected value")
     def q(v: Any) -> str:
         return json.dumps(v, ensure_ascii=False) if not isinstance(v, dict) else \
             "{ " + ", ".join(f"{k} = {q(x)}" for k, x in v.items()) + " }"

@@ -7,8 +7,12 @@ mode = "fixture"
 [transport]
 fixtures = "fixtures/world.json"
 
+[fly]
+org = "personal"        # absence on Fly is proven against this org's app list
+
 [github]
 owner = "mara-bakes"
+full_owners = ["mara-bakes"]   # the token sees every repo of these owners: a 404 there means absent
 
 [model]
 name = "opus"

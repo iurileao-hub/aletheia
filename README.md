@@ -25,10 +25,11 @@ claims and bad at being the source of truth about your infrastructure. So the mo
 does the reading (with no tools at all, and schema-validated output), and every verdict
 comes from an API call whose request and status code are printed as evidence.
 
-**Three verdicts, not two.** `confirmed`, `contradicted`, or `unverifiable`. A 404 from
-GitHub without a token may just mean "private"; a missing credential means "we could not
-look". Those are *unverifiable*, never *contradicted*: absence observed without access is
-not absence in the world.
+**Three verdicts, not two.** `confirmed`, `contradicted`, or `unverifiable`. A 404 may only
+mean "this token cannot see it"; a missing credential means "we could not look". Those are
+*unverifiable*, never *contradicted*: absence observed without access is not absence in the
+world. "Does not exist" needs positive evidence: the complete app list of a Fly organization
+you declare, or a GitHub owner you declare your token sees in full.
 
 **Propose by default, fix on request.** For each contradicted line, Aletheia proposes the
 corrected line. With `--apply` (or `[fix] auto = true`) it rewrites the line itself and
@@ -55,20 +56,43 @@ cd demo && ../.venv/bin/aletheia scan        # needs the `claude` CLI for extrac
 ../.venv/bin/aletheia scan --no-model        # pinned claims only
 ```
 
-The demo memory is fictional (a bakery's web shop) and the API answers are recorded in
-`demo/fixtures/world.json`. Sample result:
+The demo memory is fictional (a bakery's web shop) and every API answer it uses is
+recorded in `demo/fixtures/world.json`; a request with no recorded answer is reported as
+"no access", never as a 404. Sample result:
 
 ```
 - fly.app.exists `crumb-api` — memory says `true` (project_bakery_shop.md:13)
-  - observed: Fly app "crumb-api" does not exist in the organizations this token can see
-  - evidence: GET /v1/apps/crumb-api → 404
+  - observed: Fly app "crumb-api" does not exist in org "personal"
+  - evidence: GET /v1/apps/crumb-api → 404, GET /v1/apps?org_slug=personal → 200 (1 apps, "crumb-api" not among them)
   - proposed fix:
     - - The shop API runs on Fly as `crumb-api` in `gru`, scaled to zero (0 machines started).
-    + - The shop API is not on Fly as `crumb-api`: no app by that name exists ...
+    + - The shop API does not run on Fly: there is no `crumb-api` app in the `personal` org.
 - github.repo.visibility `mara-bakes/crumb` — memory says `"private"`
   - observed: "mara-bakes/crumb" is public
     + - Code lives in `mara-bakes/crumb` (public, even though it has the supplier price list).
 ```
+
+## Configuration
+
+```toml
+memory = "memory"            # the agent's memory files (*.md)
+mode = "direct"              # sprite | direct | fixture
+claims = "claims.toml"       # pinned claims, checked without the model
+
+[fly]
+org = "personal"             # absence on Fly is proven against this org's app list
+
+[github]
+owner = "you"                # fills in "?/repo" when memory names a repo without its owner
+full_owners = ["you"]        # your token sees every repo of these owners: a 404 there means absent
+
+[fix]
+auto = false                 # true = rewrite contradicted lines with a marker
+```
+
+In `direct` mode tokens come from `FLY_API_TOKEN`, `GITHUB_TOKEN` and
+`SUPABASE_ACCESS_TOKEN`. Requests only go to the official API hosts, redirects are never
+followed, and targets read from memory are validated and escaped before they reach a URL.
 
 ## What it checks today
 

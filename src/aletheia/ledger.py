@@ -35,8 +35,10 @@ class Ledger:
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(ev, dict) or not ev.get("id") or "ts" not in ev:
+                continue          # one malformed line must not take down the rest
             i = ev.get("id")
-            if ev.get("event") == "opened" and (i not in out or out[i]["status"] == "closed"):
+            if ev.get("event") == "opened" and isinstance(ev.get("claim"), dict) and (i not in out or out[i]["status"] == "closed"):
                 out[i] = {**ev, "status": "open", "opened_at": ev["ts"]}
             elif ev.get("event") == "closed" and i in out:
                 out[i].update(status="closed", closed_at=ev["ts"], reason=ev.get("reason", ""))
