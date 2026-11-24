@@ -4,3 +4,5 @@
 
 **Nothing personal leaves.** No real memory files, profile data, institutional information, or credentials. Demo data is fictional. Before any push to a public remote: run a secret scan (gitleaks or similar) and read the full diff.
 
+
+**Commit messages:** end with the `Co-Authored-By: Claude ...` line only. Never add a `Claude-Session:` trailer (it links to a private session; this repo is public).
