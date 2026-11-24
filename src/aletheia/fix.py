@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -130,11 +131,25 @@ def apply(memory: Path, history: Path, p: Proposal, day: str | None = None) -> N
     lines[i] = p.marked(day) + ending
     history.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    (history / f"{f.name}.{stamp}").write_bytes(raw)
-    tmp = f.with_name(f".{f.name}.aletheia-tmp")
-    tmp.write_bytes("".join(lines).encode("utf-8"))
-    os.chmod(tmp, f.stat().st_mode & 0o777)
-    os.replace(tmp, f)
+    _write_new(history / f"{f.name}.{stamp}", raw, 0o600)
+    # Temp file created exclusively with an unpredictable name: a symlink planted in the
+    # memory dir cannot redirect the write. Mode set on the descriptor, not the path.
+    fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=f".{f.name}.", suffix=".aletheia-tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), f.stat().st_mode & 0o777)
+            fh.write("".join(lines).encode("utf-8"))
+        os.replace(tmp, f)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _write_new(path: Path, data: bytes, mode: int) -> None:
+    """Create-only write that never follows a symlink and never overwrites."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
 
 
 def save(path: Path, proposals: list[Proposal]) -> None:

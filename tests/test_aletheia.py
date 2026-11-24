@@ -241,6 +241,15 @@ class FixSafetyTest(Demo):
             self.apply(self.prop(source="../victim.md", line=1, old="line one"))
         self.assertEqual(victim.read_text(), "line one\n")
 
+    def test_planted_symlinks_are_not_followed(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("keep me\n")
+        (self.cfg.memory / f".{self.shop.name}.aletheia-tmp").symlink_to(outside)   # the old fixed name
+        self.apply(self.prop())
+        self.assertEqual(outside.read_text(), "keep me\n")
+        self.assertIn("fixed line", self.shop.read_text())
+        self.assertFalse(self.shop.is_symlink())
+
     def test_frontmatter_line_is_refused(self):
         with self.assertRaises(fix.Refused):
             self.apply(self.prop(line=3, old=self.shop.read_text().splitlines()[2]))
