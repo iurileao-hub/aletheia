@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from ..claims import Claim
-from ..transport import Client
+import re
+
+from ..transport import Client, seg
 from . import checker, unverifiable, verdict
+
+# Fly app names: lowercase letters, digits, hyphens. Anything else read from memory is
+# not looked up (the target comes from text, and text can be planted).
+APP_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class BadTarget(ValueError):
+    pass
 
 
 def _app(claim: Claim, client: Client):
-    r = client.get(f"/v1/apps/{claim.target}")
+    if not APP_NAME.match(claim.target):
+        raise BadTarget(f'"{claim.target}" is not a valid Fly app name; not looked up')
+    r = client.get(f"/v1/apps/{seg(claim.target)}")
     if r.status == 200:
         return True, r
     if r.status == 404:
@@ -38,7 +50,7 @@ def _machines(claim: Claim, client: Client):
         # The claim presupposes the app. An app that is gone contradicts it outright:
         # "0 machines" and "does not exist" are different facts with different fixes.
         return None, verdict(claim, False, _missing(claim, r), [r.evidence]), [r.evidence]
-    m = client.get(f"/v1/apps/{claim.target}/machines")
+    m = client.get(f"/v1/apps/{seg(claim.target)}/machines")
     if m.status != 200 or not isinstance(m.body, list):
         return None, unverifiable(claim, "could not list machines", [r.evidence, m.evidence]), []
     return m.body, None, [r.evidence, m.evidence]

@@ -66,6 +66,8 @@ def check(claim: Claim, clients: dict[str, Client | NoAccess]) -> Verdict:
         return fn(claim, client)
     except NoAccess as e:
         return unverifiable(claim, str(e))
+    except ValueError as e:      # includes fly.BadTarget
+        return unverifiable(claim, str(e))
 
 
 from . import fly, github, supabase  # noqa: E402,F401  (register the checkers)

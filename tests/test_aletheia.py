@@ -190,5 +190,70 @@ class CheckerDisciplineTest(unittest.TestCase):
         self.assertEqual(v.status, UNVERIFIABLE)
 
 
+class SecurityTest(unittest.TestCase):
+    """Targets come from memory text, and memory text can be planted."""
+
+    class Recorder:
+        def __init__(self):
+            self.paths = []
+
+        def get(self, path):
+            self.paths.append(path)
+            return Response(404, {}, "GET", path, authenticated=True)
+
+    def test_planted_fly_target_is_not_requested(self):
+        rec = self.Recorder()
+        for bad in ("../../orgs/x", "app?x=1", "app/machines", "APP"):
+            v = check(Claim("m.md", 1, "q", "fly.app.exists", bad, True), {"fly": rec})
+            self.assertEqual(v.status, UNVERIFIABLE, bad)
+        self.assertEqual(rec.paths, [])
+
+    def test_planted_github_target_is_not_requested(self):
+        rec = self.Recorder()
+        for bad in ("o/..", "o/r/../../user", "o/r?x=1", "../r"):
+            v = check(Claim("m.md", 1, "q", "github.repo.exists", bad, True), {"github": rec})
+            self.assertEqual(v.status, UNVERIFIABLE, bad)
+        self.assertEqual(rec.paths, [])
+
+    def test_valid_targets_are_escaped_and_requested(self):
+        rec = self.Recorder()
+        check(Claim("m.md", 1, "q", "github.repo.exists", "o/r.js", True), {"github": rec})
+        check(Claim("m.md", 1, "q", "fly.app.exists", "shop-api", True), {"fly": rec})
+        self.assertEqual(rec.paths, ["/repos/o/r.js", "/v1/apps/shop-api"])
+
+    def test_token_never_goes_to_a_config_chosen_host(self):
+        import os
+        from aletheia.transport import make_client
+        os.environ["FLY_API_TOKEN"] = "secret"
+        try:
+            with self.assertRaises(ValueError):
+                make_client("fly", "direct", {"fly_base": "https://evil.example"})
+            with self.assertRaises(ValueError):
+                make_client("fly", "direct", {"fly_base": "http://api.machines.dev"})
+            with self.assertRaises(ValueError):
+                make_client("fly", "sprite", {"fly_connection": "c", "gateway": "https://evil.example/gw"})
+            self.assertTrue(make_client("fly", "direct", {}).base.startswith("https://api.machines.dev"))
+        finally:
+            del os.environ["FLY_API_TOKEN"]
+
+    def test_bad_base_url_makes_provider_unverifiable_not_a_crash(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "memory").mkdir()
+            (tmp / "claims.toml").write_text('[[claim]]\nkind = "fly.app.exists"\ntarget = "a"\nexpected = true\n')
+            (tmp / "aletheia.toml").write_text('mode = "direct"\n[transport]\nfly_base = "https://evil.example"\n')
+            import os
+            os.environ["FLY_API_TOKEN"] = "secret"
+            try:
+                run = engine.scan(engine.load_config(tmp / "aletheia.toml"))
+            finally:
+                del os.environ["FLY_API_TOKEN"]
+            v = run["results"][0]["verdict"]
+            self.assertEqual(v["status"], UNVERIFIABLE)
+            self.assertIn("not an official API host", v["observed"])
+        finally:
+            shutil.rmtree(tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

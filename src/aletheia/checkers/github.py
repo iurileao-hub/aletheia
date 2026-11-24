@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from ..claims import Claim
-from ..transport import Client
+import re
+
+from ..transport import Client, seg
 from . import checker, unverifiable, verdict
+
+REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}$")
 
 
 def _repo(claim: Claim, client: Client):
     if claim.target.startswith("?/") or "/" not in claim.target:
         return None, unverifiable(claim, f'repository owner unknown for "{claim.target}" '
                                          "(set github_owner in aletheia.toml)")
-    r = client.get(f"/repos/{claim.target}")
+    owner, _, name = claim.target.partition("/")
+    if not REPO.match(claim.target) or name in (".", ".."):
+        return None, unverifiable(claim, f'"{claim.target}" is not a valid owner/name; not looked up')
+    r = client.get(f"/repos/{seg(owner)}/{seg(name)}")
     if r.status == 200:
         return r, None
     if r.status == 404 and not r.authenticated:

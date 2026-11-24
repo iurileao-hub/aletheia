@@ -65,6 +65,8 @@ def _clients(cfg: Config) -> dict:
             out[prov] = make_client(prov, cfg.mode, cfg.transport)
         except NoAccess as e:
             out[prov] = e
+        except ValueError as e:          # e.g. a base URL that is not an official host
+            out[prov] = NoAccess(f"{prov}: {e}")
     return out
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,28 @@ API_BASE = {
 }
 TOKEN_ENV = {"fly": "FLY_API_TOKEN", "github": "GITHUB_TOKEN", "supabase": "SUPABASE_ACCESS_TOKEN"}
 SPRITE_GATEWAY = "https://api.sprites.dev/v1/gateway"
+
+
+# A base URL from config can redirect requests (and, in direct mode, the token) to any
+# host. Overrides are accepted only for the official hosts, unless the person running
+# Aletheia opts in through the environment (a cloned repo's aletheia.toml cannot do that).
+ALLOWED_HOSTS = {"api.machines.dev", "api.github.com", "api.supabase.com", "api.sprites.dev"}
+ALLOW_ENV = "ALETHEIA_ALLOW_CUSTOM_BASE"
+
+
+def safe_base(url: str) -> str:
+    u = urllib.parse.urlsplit(url)
+    if os.environ.get(ALLOW_ENV) == "1":
+        return url
+    if u.scheme != "https" or u.hostname not in ALLOWED_HOSTS:
+        raise ValueError(f"refusing base URL {url!r}: not an official API host "
+                         f"(set {ALLOW_ENV}=1 to allow it on purpose)")
+    return url
+
+
+def seg(value: str) -> str:
+    """One path segment, escaped: a target read from memory can never add path or query."""
+    return urllib.parse.quote(value, safe="")
 
 
 class NoAccess(Exception):
@@ -99,7 +122,7 @@ def make_client(provider: str, mode: str, settings: dict | None = None) -> Clien
         if not conn:
             raise NoAccess(f"{provider}: no Sprites connector configured "
                            f"(set {provider}_connection or ALETHEIA_{provider.upper()}_CONNECTION)")
-        gateway = settings.get("gateway", SPRITE_GATEWAY)
+        gateway = safe_base(settings.get("gateway", SPRITE_GATEWAY))
         return HttpClient(provider, f"{gateway}/{provider}/{conn}", {}, authenticated=True)
     if mode == "direct":
         token = os.environ.get(TOKEN_ENV[provider])
@@ -108,6 +131,6 @@ def make_client(provider: str, mode: str, settings: dict | None = None) -> Clien
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         if not token and provider != "github":
             raise NoAccess(f"{provider}: no {TOKEN_ENV[provider]} in the environment")
-        return HttpClient(provider, settings.get(f"{provider}_base", API_BASE[provider]), headers,
+        return HttpClient(provider, safe_base(settings.get(f"{provider}_base", API_BASE[provider])), headers,
                           authenticated=bool(token))
     raise ValueError(f"unknown mode {mode!r}")
