@@ -1,0 +1,22 @@
+# Live demo: runs inside a Fly Sprite; every API call goes through a Sprites connector.
+memory = "memory"
+state = ".aletheia"
+mode = "sprite"
+
+[transport]
+fly_connection = "fly-readonly"        # Custom API connector, read-only Fly token behind it
+github_connection = "iurileao-hub"     # GitHub connector
+# no Supabase connector on purpose: those claims come out unverifiable
+
+[fly]
+org = "personal"                       # absence is proven against this org's complete app list
+
+[github]
+owner = "iurileao-hub"
+
+[model]
+name = "opus"
+effort = "high"
+
+[fix]
+auto = false
