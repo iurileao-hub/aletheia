@@ -125,10 +125,15 @@ class GroundingTest(Base):
         data[key] = [{"source": "feedback_deploys.md", "line": 10, "quote": "anything", "kind": "fly.app.exists",
                       "target": "crumb-api", "expected": False}]
         cache.write_text(json.dumps(data))
+        shop = next(k for k in data if k.startswith("project_bakery_shop.md:"))
+        line13 = self.lines(self.shop)[12].strip()
+        data[shop] = [{"source": "feedback_deploys.md", "line": 13, "quote": line13,   # true quote, other file
+                       "kind": "fly.app.exists", "target": "crumb-api", "expected": True}]
+        cache.write_text(json.dumps(data))
         run = engine.scan(self.cfg, FakeModel(self.mem))
         self.assertEqual(run["sent_to_model"], 0)
         self.assertFalse(any(r["claim"]["source"] == "feedback_deploys.md" for r in run["results"]))
-        self.assertEqual(run["ungrounded"], 1)
+        self.assertEqual(run["ungrounded"], 2)
 
     def test_one_model_call_per_file(self):
         m = Scripted()

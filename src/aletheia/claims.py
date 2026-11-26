@@ -161,9 +161,9 @@ class Extractor:
             except (TypeError, ValueError):
                 hint = 0
             line = s.ground(hint, str(c.get("quote", "")))
-            if line is None or not target_in(s.lines[line - 1], c["kind"].split(".")[0], c["target"]):
+            if line is None:
                 self.ungrounded += 1
-                continue
+                continue                 # the subject-on-the-line test runs when claims are read out
             out.append({**c, "source": s.name, "line": line, "quote": s.lines[line - 1].strip()})
         return out
 
@@ -180,8 +180,8 @@ class Extractor:
             write_atomic(self.cache_path, json.dumps(self.cache, indent=1, ensure_ascii=False).encode())
         claims = []
         for s in snapshots:
-            # The cache is state on disk, not authority: what comes out of it is grounded
-            # again against this run's snapshot, like a fresh answer would be.
+            # One gate for fresh answers and cached ones alike (the cache is state on disk, not
+            # authority): the quote is this line of this snapshot, and the subject is on it.
             for c in self.cache.get(self._key(s), []):
                 line = c.get("line") if isinstance(c, dict) else None
                 if (isinstance(line, int) and 1 <= line <= len(s.lines) and isinstance(c.get("target"), str)
