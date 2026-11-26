@@ -375,6 +375,131 @@ class SecurityTest(unittest.TestCase):
         finally:
             del os.environ["FLY_API_TOKEN"]
 
+    def _listing(self, *conns):
+        return {"available": [], "connections": list(conns)}
+
+    def test_sprite_mode_uses_the_listed_gateway_url(self):
+        from aletheia import transport
+        gw = "https://api.sprites.dev/v1/gateway"
+        conn = {"id": "nsUO", "provider": "custom_api", "provider_account_name": "fly-readonly",
+                "gateway_base_url": f"{gw}/custom_api/nsUO"}
+        seen = []
+        real = transport.gateway_listing
+        transport.gateway_listing = lambda g: seen.append(g) or self._listing(conn)
+        try:
+            for name in ("fly-readonly", "nsUO"):          # by name or by id
+                c = make_client("fly", "sprite", {"fly_connection": name})
+                self.assertEqual(c.base, f"{gw}/custom_api/nsUO")
+                self.assertEqual(c.headers, {})            # the Sprite never sends a credential
+            self.assertEqual(seen, [gw, gw])
+            with self.assertRaises(NoAccess):              # not connected (or not shared with this Sprite)
+                make_client("fly", "sprite", {"fly_connection": "missing"})
+            twin = dict(conn, id="other")                  # two connectors with the same name: refuse to guess
+            transport.gateway_listing = lambda g: self._listing(conn, twin)
+            with self.assertRaises(NoAccess):
+                make_client("fly", "sprite", {"fly_connection": "fly-readonly"})
+        finally:
+            transport.gateway_listing = real
+
+    def test_listed_gateway_url_is_not_trusted_blindly(self):
+        from aletheia import transport
+        real = transport.gateway_listing
+        try:
+            for bad in ("https://evil.example/v1/gateway/x/y", "http://api.sprites.dev/v1/gateway/x/y",
+                        "https://api.sprites.dev/v1/oauth/connections", "https://api.sprites.dev/v1/gatewayX/y"):
+                conn = {"id": "c1", "provider": "custom_api", "gateway_base_url": bad}
+                transport.gateway_listing = lambda g, conn=conn: self._listing(conn)
+                with self.assertRaises(ValueError, msg=bad):
+                    make_client("fly", "sprite", {"fly_connection": "c1"})
+        finally:
+            transport.gateway_listing = real
+
+    def test_fly_token_keeps_its_own_scheme(self):
+        os.environ["FLY_API_TOKEN"] = "FlyV1 fm2_abc"
+        try:
+            self.assertEqual(make_client("fly", "direct", {}).headers["Authorization"], "FlyV1 fm2_abc")
+        finally:
+            del os.environ["FLY_API_TOKEN"]
+        os.environ["FLY_API_TOKEN"] = "plain"
+        try:
+            self.assertEqual(make_client("fly", "direct", {}).headers["Authorization"], "Bearer plain")
+        finally:
+            del os.environ["FLY_API_TOKEN"]
+
+    def _chat_server(self, reply, seen):
+        import http.server
+        import threading
+
+        class Chat(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, self.headers.get("Authorization"), body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": reply}}]}).encode())
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Chat)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}/v1"
+
+    def test_openai_compatible_runner(self):
+        from aletheia.claims import CLAIMS_SCHEMA
+        from aletheia.model import make_runner
+        good = {"claims": [{"source": "a.md", "line": 1, "quote": "q", "kind": "fly.app.exists",
+                            "target": "api", "expected": True}]}
+        seen = []
+        base = self._chat_server("```json\n" + json.dumps(good) + "\n```", seen)
+        os.environ["TEST_MODEL_KEY"] = "k-123"
+        try:
+            run = make_runner({"backend": "openai-compatible", "name": "some/model",
+                               "base_url": base, "api_key_env": "TEST_MODEL_KEY"}, "direct", {})
+            self.assertEqual(run("read this", CLAIMS_SCHEMA), good)
+        finally:
+            del os.environ["TEST_MODEL_KEY"]
+        path, auth, body = seen[0]
+        self.assertEqual((path, auth, body["model"]), ("/v1/chat/completions", "Bearer k-123", "some/model"))
+        self.assertEqual(body["response_format"]["json_schema"]["schema"], CLAIMS_SCHEMA)
+
+    def test_openai_compatible_runner_rejects_bad_output(self):
+        from aletheia.claims import CLAIMS_SCHEMA
+        from aletheia.model import make_runner
+        for reply in ("not json", json.dumps({"items": []}),
+                      json.dumps({"claims": [{"source": "a.md", "line": "one", "quote": "q",
+                                              "kind": "fly.app.exists", "target": "x", "expected": 1}]}),
+                      json.dumps({"claims": [{"source": "a.md", "line": 1, "quote": "q",
+                                              "kind": "made.up", "target": "x", "expected": 1}]})):
+            base = self._chat_server(reply, [])
+            run = make_runner({"backend": "openai-compatible", "name": "m", "base_url": base}, "direct", {})
+            with self.assertRaises(RuntimeError, msg=reply):
+                run("p", CLAIMS_SCHEMA)
+
+    def test_model_endpoint_rules(self):
+        from aletheia import transport
+        from aletheia.model import make_runner
+        for bad in ("http://evil.example/v1", "https://u@evil.example/v1", "ftp://x/v1"):
+            with self.assertRaises(ValueError, msg=bad):
+                make_runner({"backend": "openai-compatible", "name": "m", "base_url": bad}, "direct", {})
+        with self.assertRaises(ValueError):          # a key never sits in the config file
+            make_runner({"backend": "openai-compatible", "name": "m", "base_url": "https://x.example/v1",
+                         "api_key": "sk-oops"}, "direct", {})
+        with self.assertRaises(ValueError):
+            make_runner({"backend": "gpt-magic"}, "direct", {})
+        real = transport.gateway_listing
+        transport.gateway_listing = lambda g: {"connections": [{
+            "id": "o1", "provider": "ollama", "gateway_base_url": f"{g}/ollama/o1"}]}
+        try:                                          # in a Sprite, the model can sit behind a connector too
+            run = make_runner({"backend": "openai-compatible", "name": "m", "connection": "o1",
+                               "base_path": "/v1"}, "sprite", {})
+            self.assertEqual(run.endpoint, "https://api.sprites.dev/v1/gateway/ollama/o1/v1/chat/completions")
+            self.assertEqual(run.headers, {})
+        finally:
+            transport.gateway_listing = real
+
     def test_redirects_are_not_followed(self):
         import http.server
         import threading

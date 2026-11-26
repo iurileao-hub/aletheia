@@ -34,6 +34,7 @@ class Config:
     context: Context = field(default_factory=Context)
     model: str = "opus"
     effort: str = "high"
+    model_cfg: dict = field(default_factory=dict)
     auto_fix: bool = False
 
 
@@ -65,6 +66,7 @@ def load_config(path: str | Path | None = None) -> Config:
                         github_full_owners=list(raw.get("github", {}).get("full_owners", []))),
         model=raw.get("model", {}).get("name", "opus"),
         effort=raw.get("model", {}).get("effort", "high"),
+        model_cfg=dict(raw.get("model", {})),
         auto_fix=bool(raw.get("fix", {}).get("auto", False)),
     )
     if not cfg.memory.is_dir():
@@ -86,7 +88,8 @@ def _clients(cfg: Config) -> dict:
 
 def gather(cfg: Config, runner) -> tuple[list[Claim], int]:
     files = sorted(cfg.memory.glob("*.md"))
-    extracted, sent = (Extractor(runner, cfg.state / "claims-cache.json", cfg.model).extract(files)
+    extracted, sent = (Extractor(runner, cfg.state / "claims-cache.json",
+                                         f"{cfg.model_cfg.get('backend', 'claude-code')}:{cfg.model}").extract(files)
                        if runner else ([], 0))
     claims: dict[str, Claim] = {}
     for c in extracted + load_pinned(cfg.pinned):   # pinned last: wins over the same extracted claim

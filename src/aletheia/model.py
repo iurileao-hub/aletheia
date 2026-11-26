@@ -1,21 +1,41 @@
 """The model, used for reading only: extracting claims and (optionally) rewriting a
-contradicted line. Runs through `claude -p`, which is preinstalled on Sprites.
+contradicted line. The model never judges: APIs do. A weak or misconfigured model yields
+fewer claims, never a false verdict, so the provider is the user's choice.
 
-- `--tools ""`: the model gets no tools at all. It reads what we send; it cannot go
-  looking, and it cannot act.
-- `--json-schema`: the answer is validated structured output, not JSON fished out of prose.
-- `--strict-mcp-config --setting-sources ""`: no MCP servers, no user settings. A run
-  must not depend on, or disturb, whatever else is configured on the machine.
-- The binary is resolved by absolute path: cron's minimal PATH once silently killed a
-  scheduled auditor for 11 weeks by not finding `claude`.
+Two backends, one interface (``runner(prompt, schema) -> dict``):
+
+claude-code (default)
+  ``claude -p``, preinstalled on Sprites. Any way Claude Code authenticates works:
+  a subscription (``claude login`` / ``claude setup-token``), ``ANTHROPIC_API_KEY``, or a
+  Sprites Anthropic connector via ``ANTHROPIC_BASE_URL``. Aletheia does not need to know.
+  - ``--tools ""``: no tools at all. It reads what we send; it cannot go looking or act.
+  - ``--json-schema``: validated structured output, not JSON fished out of prose.
+  - ``--strict-mcp-config --setting-sources ""``: no MCP servers, no user settings.
+  - The binary is resolved by absolute path: cron's minimal PATH once silently killed a
+    scheduled auditor for 11 weeks by not finding ``claude``.
+
+openai-compatible
+  Any ``/chat/completions`` endpoint (OpenRouter, OpenAI, Ollama, Fireworks, ...). The
+  credential comes from a Sprites connector (``connection``: nothing secret in the Sprite)
+  or from an environment variable named by ``api_key_env``; never from the config file.
+  Not every provider enforces a JSON schema, so the answer is validated here.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
+
+from . import transport
+
+BACKENDS = ("claude-code", "openai-compatible")
 
 
 def claude_runner(model: str = "opus", effort: str = "high", timeout: int = 900):
@@ -35,3 +55,89 @@ def claude_runner(model: str = "opus", effort: str = "high", timeout: int = 900)
             raise RuntimeError("claude -p returned no structured output")
         return out
     return run
+
+
+def conforms(value, schema: dict, where: str = "$") -> None:
+    """The subset of JSON Schema that Aletheia's own schemas use. Raises ValueError."""
+    t = schema.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool}
+    if t in types and not isinstance(value, types[t]):
+        raise ValueError(f"{where}: expected {t}")
+    if t == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+        raise ValueError(f"{where}: expected integer")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{where}: {value!r} not in the vocabulary")
+    if t == "object":
+        for k in schema.get("required", []):
+            if k not in value:
+                raise ValueError(f"{where}: missing {k!r}")
+        for k, sub in schema.get("properties", {}).items():
+            if k in value:
+                conforms(value[k], sub, f"{where}.{k}")
+    if t == "array" and "items" in schema:
+        for i, item in enumerate(value):
+            conforms(item, schema["items"], f"{where}[{i}]")
+
+
+def model_base(url: str) -> str:
+    """https anywhere; plain http only to this machine (a local Ollama). No userinfo,
+    no query: the key is sent to exactly the host written here."""
+    u = urllib.parse.urlsplit(url)
+    local = u.hostname in ("127.0.0.1", "localhost", "::1")
+    if (re.search(r"[\\@\s]", url) or u.query or u.fragment or not u.hostname
+            or not (u.scheme == "https" or (u.scheme == "http" and local))):
+        raise ValueError(f"refusing model endpoint {url!r}: https, or http to localhost only")
+    return url.rstrip("/")
+
+
+class OpenAIRunner:
+    def __init__(self, endpoint: str, model: str, headers: dict[str, str], timeout: int = 600):
+        self.endpoint, self.model, self.headers, self.timeout = endpoint, model, headers, timeout
+
+    def __call__(self, prompt: str, schema: dict) -> dict:
+        body = {"model": self.model, "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_schema",
+                                    "json_schema": {"name": "aletheia", "schema": schema}}}
+        req = urllib.request.Request(self.endpoint, data=json.dumps(body).encode(), method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json",
+            "User-Agent": "aletheia/0.1", **self.headers})
+        try:
+            with transport._OPENER.open(req, timeout=self.timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"model endpoint answered {e.code}: {e.read()[:300]!r}") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise RuntimeError(f"model endpoint unreachable ({getattr(e, 'reason', e)})") from e
+        try:
+            text = json.loads(raw)["choices"][0]["message"]["content"]
+            fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", text, re.S)
+            out = json.loads(fenced.group(1) if fenced else text)
+            conforms(out, schema)
+        except (KeyError, IndexError, TypeError, ValueError) as e:   # JSONDecodeError is a ValueError
+            raise RuntimeError(f"model answer does not fit the schema: {e}") from e
+        return out
+
+
+def make_runner(m: dict, mode: str, transport_settings: dict):
+    """Build the runner the ``[model]`` table asks for."""
+    backend = m.get("backend", "claude-code")
+    if backend not in BACKENDS:
+        raise ValueError(f"unknown model backend {backend!r} (one of {', '.join(BACKENDS)})")
+    if "api_key" in m:
+        raise ValueError("[model] api_key: keys do not go in the config file; "
+                         "use api_key_env, or a Sprites connector")
+    if backend == "claude-code":
+        return claude_runner(m.get("name", "opus"), m.get("effort", "high"))
+    if not m.get("name"):
+        raise ValueError("[model] name: the openai-compatible backend needs a model id")
+    if m.get("connection"):
+        if mode != "sprite":
+            raise ValueError("[model] connection only works inside a Sprite (mode = \"sprite\")")
+        gateway = transport.safe_base(transport_settings.get("gateway", transport.SPRITE_GATEWAY)).rstrip("/")
+        base, headers = transport.sprite_base("model", m["connection"], gateway), {}
+        base += "/" + m.get("base_path", "").strip("/") if m.get("base_path") else ""
+    else:
+        base = model_base(m.get("base_url", ""))
+        key = os.environ.get(m["api_key_env"], "") if m.get("api_key_env") else ""
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+    return OpenAIRunner(base.rstrip("/") + "/chat/completions", m["name"], headers)

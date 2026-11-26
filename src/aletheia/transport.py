@@ -126,6 +126,42 @@ class FixtureClient(Client):
         return Response(hit.get("status", 200), hit.get("body"), "GET", path)
 
 
+_LISTINGS: dict[str, dict] = {}
+
+
+def gateway_listing(gateway: str) -> dict:
+    """The Sprite's view of its connectors (``GET <gateway>/list``), fetched once per run.
+    No credential is sent: the gateway knows the calling Sprite by Fly.io's request signature."""
+    if gateway not in _LISTINGS:
+        r = HttpClient("sprites", gateway, {}, authenticated=False).get("/list")
+        if r.status != 200 or not isinstance(r.body, dict):
+            raise NoAccess(f"sprites gateway: listing connectors failed ({r.evidence}); "
+                           "is this running inside a Sprite?")
+        _LISTINGS[gateway] = r.body
+    return _LISTINGS[gateway]
+
+
+def sprite_base(provider: str, conn: str, gateway: str) -> str:
+    """Resolve a connector, by id or by name, to the base URL the gateway itself reports.
+
+    Gateway URLs are discovered, never assembled: a Custom API connector for Fly lives under
+    ``custom_api/<id>``, not ``fly/<id>``. The reported URL is network text, so it must still be
+    an official https host and sit under this gateway's prefix."""
+    found = [c for c in gateway_listing(gateway).get("connections") or []
+             if isinstance(c, dict) and conn in (c.get("id"), c.get("provider_account_name"))]
+    if not found:
+        raise NoAccess(f"{provider}: connector {conn!r} is not connected to this Sprite "
+                       f"(see {gateway}/list)")
+    if len(found) > 1:
+        raise NoAccess(f"{provider}: {len(found)} connectors answer to {conn!r}; use the connection id")
+    c = found[0]
+    base = c.get("gateway_base_url") or f"{gateway}/{seg(str(c.get('provider')))}/{seg(str(c.get('id')))}"
+    base = safe_base(base).rstrip("/")
+    if not base.startswith(gateway + "/"):
+        raise ValueError(f"{provider}: gateway reported {base!r}, outside {gateway}/")
+    return base
+
+
 def make_client(provider: str, mode: str, settings: dict | None = None) -> Client:
     settings = settings or {}
     if mode == "fixture":
@@ -138,13 +174,15 @@ def make_client(provider: str, mode: str, settings: dict | None = None) -> Clien
                            f"(set {provider}_connection or ALETHEIA_{provider.upper()}_CONNECTION)")
         if not CONNECTION.fullmatch(conn):
             raise ValueError(f"{provider}: invalid connection name {conn!r}")
-        gateway = safe_base(settings.get("gateway", SPRITE_GATEWAY))
-        return HttpClient(provider, f"{gateway.rstrip('/')}/{provider}/{seg(conn)}", {}, authenticated=True)
+        gateway = safe_base(settings.get("gateway", SPRITE_GATEWAY)).rstrip("/")
+        return HttpClient(provider, sprite_base(provider, conn, gateway), {}, authenticated=True)
     if mode == "direct":
         token = os.environ.get(TOKEN_ENV[provider])
         if not token and provider != "github":
             raise NoAccess(f"{provider}: no {TOKEN_ENV[provider]} in the environment")
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        # Fly tokens carry their own scheme ("FlyV1 fm2_..."); everything else is a bearer token.
+        scheme = "" if token and token.startswith("FlyV1 ") else "Bearer "
+        headers = {"Authorization": f"{scheme}{token}"} if token else {}
         if provider == "github":
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         return HttpClient(provider, safe_base(settings.get(f"{provider}_base", API_BASE[provider])), headers,

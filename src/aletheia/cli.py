@@ -15,7 +15,7 @@ import sys
 from . import engine, fix
 from .claims import Claim, pin
 from .ledger import Ledger
-from .model import claude_runner
+from .model import make_runner
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,8 +37,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.cmd == "scan":
-        runner = None if args.no_model else claude_runner(cfg.model, cfg.effort)
-        run = engine.scan(cfg, runner, apply_fixes=True if args.apply else None)
+        try:
+            runner = None if args.no_model else make_runner(cfg.model_cfg, cfg.mode, cfg.transport)
+        except ValueError as e:
+            print(f"aletheia: {e}", file=sys.stderr)
+            return 2
+        try:
+            run = engine.scan(cfg, runner, apply_fixes=True if args.apply else None)
+        except RuntimeError as e:   # the model could not read: say so, and check nothing on a half read
+            print(f"aletheia: the model step failed, nothing was checked: {e}", file=sys.stderr)
+            return 2
         sys.stdout.write(json.dumps(run, indent=1, ensure_ascii=False) + "\n" if args.json else engine.report(run))
         return 1 if any(r["verdict"]["status"] == "contradicted" for r in run["results"]) else 0
 
