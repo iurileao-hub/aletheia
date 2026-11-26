@@ -180,7 +180,17 @@ class Extractor:
             write_atomic(self.cache_path, json.dumps(self.cache, indent=1, ensure_ascii=False).encode())
         claims = []
         for s in snapshots:
-            claims += _from_json(self.cache.get(self._key(s), []))
+            # The cache is state on disk, not authority: what comes out of it is grounded
+            # again against this run's snapshot, like a fresh answer would be.
+            for c in self.cache.get(self._key(s), []):
+                line = c.get("line") if isinstance(c, dict) else None
+                if (isinstance(line, int) and 1 <= line <= len(s.lines) and isinstance(c.get("target"), str)
+                        and isinstance(c.get("kind"), str) and c.get("source") == s.name
+                        and c.get("quote") == s.lines[line - 1].strip()
+                        and target_in(s.lines[line - 1], c["kind"].split(".")[0], c["target"])):
+                    claims += _from_json([c])
+                else:
+                    self.ungrounded += 1
         return claims, sent
 
 

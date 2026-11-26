@@ -117,6 +117,19 @@ class GroundingTest(Base):
         self.cfg.model_cfg["effort"] = "low"
         self.assertEqual(engine.scan(self.cfg, FakeModel(self.mem))["sent_to_model"], 3)
 
+    def test_a_tampered_cache_is_grounded_again(self):
+        engine.scan(self.cfg, FakeModel(self.mem))
+        cache = self.cfg.state / "claims-cache.json"
+        data = json.loads(cache.read_text())
+        key = next(k for k in data if k.startswith("feedback_deploys.md:"))
+        data[key] = [{"source": "feedback_deploys.md", "line": 10, "quote": "anything", "kind": "fly.app.exists",
+                      "target": "crumb-api", "expected": False}]
+        cache.write_text(json.dumps(data))
+        run = engine.scan(self.cfg, FakeModel(self.mem))
+        self.assertEqual(run["sent_to_model"], 0)
+        self.assertFalse(any(r["claim"]["source"] == "feedback_deploys.md" for r in run["results"]))
+        self.assertEqual(run["ungrounded"], 1)
+
     def test_one_model_call_per_file(self):
         m = Scripted()
         run = engine.scan(self.cfg, m)

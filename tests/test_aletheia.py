@@ -12,6 +12,8 @@ from aletheia.ledger import Ledger
 from aletheia.transport import FixtureClient, NoAccess, Response, make_client, safe_base, seg
 
 DEMO = Path(__file__).resolve().parent.parent / "demo"
+for _k in ("ALETHEIA_ALLOW_CUSTOM_BASE", "ALETHEIA_MODE", "ALETHEIA_CONFIG"):   # the suite must not depend
+    os.environ.pop(_k, None)                                                    # on the caller's shell
 
 # What a model would extract from demo/memory: the tests replace the model, not the checkers.
 EXTRACTED = [
