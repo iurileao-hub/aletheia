@@ -18,6 +18,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .memory import Snapshot, target_in
+from .safefs import append_line, read_text, write_atomic
+
 # The vocabulary. A kind the checkers do not know is reported as unverifiable, never
 # silently dropped: coverage has to be visible.
 KINDS: dict[str, str] = {
@@ -82,11 +85,6 @@ FILES:
 {files}"""
 
 
-def numbered(path: Path) -> str:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    return f"===== {path.name} =====\n" + "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines, 1))
-
-
 def _from_json(items: list[dict], origin: str = "model") -> list[Claim]:
     """Unknown kinds are KEPT: the checker reports them as unverifiable, so a typo in a
     pinned claim shows up instead of vanishing (coverage has to be visible)."""
@@ -123,50 +121,74 @@ Runner = Callable[[str, dict], dict]
 
 
 class Extractor:
-    """Model-backed extraction with a cache keyed by each file's content hash: an
-    unchanged file is never sent to the model twice."""
+    """Model-backed extraction, ONE FILE PER CALL, cached by each file's content hash.
+
+    The model's answer is a reading, not a fact, so nothing it says is kept as given:
+    - the source is the file this call was about (assigned here, not by the model);
+    - the quote must be a line of that file, and the stored quote and line number are
+      the file's own (``Snapshot.ground``), never the model's;
+    - the claim's target must be written on that line.
+    A claim that fails any of these is dropped and counted as ungrounded. A model can
+    still MISREAD a line (take "private" for "public"); no deterministic check catches
+    that, which is why every verdict carries its evidence and fixes are proposed by default.
+    """
 
     def __init__(self, runner: "Runner", cache_path: Path, model_id: str = ""):
         self.runner = runner
         self.cache_path = cache_path
-        self.cache: dict[str, list[dict]] = (json.loads(cache_path.read_text())
-                                             if cache_path.exists() else {})
-        self.unmatched: list[dict] = []   # claims whose `source` named no file in the batch
+        try:
+            loaded = json.loads(read_text(cache_path) or "{}")
+        except (OSError, ValueError):
+            loaded = {}
+        self.cache: dict[str, list[dict]] = loaded if isinstance(loaded, dict) else {}
+        self.ungrounded = 0
         # A new prompt, vocabulary or model reads differently: the cache must not outlive them.
         self.reader = hashlib.sha256((PROMPT + json.dumps(KINDS) + model_id).encode()).hexdigest()[:8]
 
-    def _key(self, path: Path) -> str:
-        return f"{path.name}:{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}:{self.reader}"
+    def _key(self, s: Snapshot) -> str:
+        return f"{s.name}:{hashlib.sha256(s.data).hexdigest()[:16]}:{self.reader}"
 
-    def extract(self, files: list[Path]) -> tuple[list[Claim], int]:
+    def _read(self, s: Snapshot) -> list[dict]:
+        prompt = PROMPT.format(kinds="\n".join(f"- {k}: {v}" for k, v in KINDS.items()), files=s.numbered())
+        got = self.runner(prompt, CLAIMS_SCHEMA).get("claims", [])
+        out = []
+        for c in got if isinstance(got, list) else []:
+            if not isinstance(c, dict) or not isinstance(c.get("kind"), str) or not isinstance(c.get("target"), str):
+                self.ungrounded += 1
+                continue
+            try:
+                hint = int(c.get("line", 0))
+            except (TypeError, ValueError):
+                hint = 0
+            line = s.ground(hint, str(c.get("quote", "")))
+            if line is None or not target_in(s.lines[line - 1], c["kind"].split(".")[0], c["target"]):
+                self.ungrounded += 1
+                continue
+            out.append({**c, "source": s.name, "line": line, "quote": s.lines[line - 1].strip()})
+        return out
+
+    def extract(self, snapshots: list[Snapshot]) -> tuple[list[Claim], int]:
         """Returns (claims, files sent to the model)."""
-        todo = [p for p in files if self._key(p) not in self.cache]
-        if todo:
-            prompt = PROMPT.format(kinds="\n".join(f"- {k}: {v}" for k, v in KINDS.items()),
-                                   files="\n\n".join(numbered(p) for p in todo))
-            got = [c for c in self.runner(prompt, CLAIMS_SCHEMA).get("claims", []) if isinstance(c, dict)]
-            names = {p.name for p in todo}
-            for c in got:                      # the model may answer "memory/x.md" for "x.md"
-                c["source"] = Path(str(c.get("source", ""))).name
-            self.unmatched = [c for c in got if c["source"] not in names]
-            for p in todo:
-                mine = [c for c in got if c["source"] == p.name]
-                if mine or not self.unmatched:
-                    self.cache[self._key(p)] = mine
-                # else: claims came back under names we cannot place; do not cache this
-                # file as "no claims", or the misreading would be remembered forever
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps(self.cache, indent=1, ensure_ascii=False))
+        sent = 0
+        for s in snapshots:
+            if self._key(s) not in self.cache:
+                self.cache[self._key(s)] = self._read(s)   # a failed call raises: nothing cached
+                sent += 1
+        if sent:
+            live = {self._key(s) for s in snapshots}      # forget files that changed or left
+            self.cache = {k: v for k, v in self.cache.items() if k in live}
+            write_atomic(self.cache_path, json.dumps(self.cache, indent=1, ensure_ascii=False).encode())
         claims = []
-        for p in files:
-            claims += _from_json(self.cache.get(self._key(p), []))
-        return claims, len(todo)
+        for s in snapshots:
+            claims += _from_json(self.cache.get(self._key(s), []))
+        return claims, sent
 
 
 def load_pinned(path: Path) -> list[Claim]:
-    if not path.exists():
+    text = read_text(path)
+    if text is None:
         return []
-    items = tomllib.loads(path.read_text(encoding="utf-8")).get("claim", [])
+    items = tomllib.loads(text).get("claim", [])
     for c in items:
         c.setdefault("source", "claims.toml")
         c.setdefault("line", 0)
@@ -174,15 +196,31 @@ def load_pinned(path: Path) -> list[Claim]:
     return _from_json(items, origin="pinned")
 
 
+def _toml(v: Any) -> str:
+    """TOML for the values a claim can hold. JSON string escaping with ensure_ascii is valid
+    TOML (control characters and DEL come out as \\uXXXX); keys are always quoted."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=True)
+    if isinstance(v, dict) and all(isinstance(k, str) for k in v):
+        return "{ " + ", ".join(f"{json.dumps(k, ensure_ascii=True)} = {_toml(x)}" for k, x in v.items()) + " }"
+    raise ValueError(f"cannot pin a value of type {type(v).__name__}")
+
+
 def pin(path: Path, claim: Claim) -> None:
-    """Append a claim to claims.toml (TOML written by hand: stdlib has no writer)."""
+    """Append a claim to claims.toml. The block is parsed back before it is written: a pin
+    that the next scan could not read must never reach the file."""
     if claim.expected is None:
         raise ValueError("cannot pin a claim without an expected value")
-    def q(v: Any) -> str:
-        return json.dumps(v, ensure_ascii=False) if not isinstance(v, dict) else \
-            "{ " + ", ".join(f"{k} = {q(x)}" for k, x in v.items()) + " }"
-    block = (f"\n[[claim]]\nkind = {q(claim.kind)}\ntarget = {q(claim.target)}\n"
-             f"expected = {q(claim.expected)}\nsource = {q(claim.source)}\nline = {claim.line}\n"
-             f"quote = {q(claim.quote)}\n")
-    with path.open("a", encoding="utf-8") as f:
-        f.write(block)
+    if claim.kind not in KINDS:
+        raise ValueError(f"cannot pin unknown kind {claim.kind!r}")
+    fields = {"kind": claim.kind, "target": claim.target, "expected": claim.expected,
+              "source": claim.source, "line": int(claim.line), "quote": claim.quote}
+    block = "\n[[claim]]\n" + "".join(f"{k} = {_toml(v)}\n" for k, v in fields.items())
+    back = tomllib.loads(block)["claim"][0]
+    if back != fields:
+        raise ValueError("the pinned claim does not survive a TOML round trip")
+    append_line(path, block)

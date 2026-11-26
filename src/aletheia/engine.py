@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -13,9 +14,12 @@ from . import fix
 from .checkers import CONFIRMED, CONTRADICTED, UNVERIFIABLE, Context, check
 from .claims import Claim, Extractor, load_pinned
 from .ledger import Ledger
+from .memory import Snapshot, norm, read_dir
+from .safefs import ensure_dir, write_atomic
 from .transport import NoAccess, make_client
 
 PROVIDERS = ("fly", "github", "supabase")
+MODES = ("direct", "sprite", "fixture")
 
 
 class ConfigError(Exception):
@@ -38,36 +42,59 @@ class Config:
     auto_fix: bool = False
 
 
+def _typed(raw: dict, key: str, kind, default, where: str = ""):
+    v = raw.get(key, default)
+    if not isinstance(v, kind) or (kind is int and isinstance(v, bool)):
+        raise ConfigError(f"{where}{key} must be a {kind.__name__}, got {v!r}")
+    return v
+
+
 def load_config(path: str | Path | None = None) -> Config:
     """A missing config is an error, not an empty green run: "0 claims, all good" from a
-    mistyped path is the kind of false confidence this tool exists to remove."""
+    mistyped path is the kind of false confidence this tool exists to remove.
+
+    The config is trusted like a Makefile: it chooses where memory is read, which model
+    receives it and with which key. Run a config you did not write only after reading it.
+    Values are type-checked (``auto = "false"`` is an error, not "true")."""
     p = Path(path or os.environ.get("ALETHEIA_CONFIG") or "aletheia.toml").resolve()
     if not p.is_file():
         raise ConfigError(f"no config at {p} (create an aletheia.toml or pass --config)")
-    raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise ConfigError(f"{p.name}: not valid TOML ({e})") from None
     root = p.parent
+    tables = {k: _typed(raw, k, dict, {}) for k in ("transport", "fly", "github", "supabase", "model", "fix")}
 
     def rel(v, default):
         q = Path(os.path.expanduser(v or default))
         return q if q.is_absolute() else root / q
 
-    transport = dict(raw.get("transport", {}))
+    transport = dict(tables["transport"])
     if "fixtures" in transport:
-        transport["fixtures"] = str(rel(transport["fixtures"], ""))
+        transport["fixtures"] = str(rel(_typed(transport, "fixtures", str, ""), ""))
+    owners = _typed(tables["github"], "full_owners", list, [], "[github] ")
+    if not all(isinstance(o, str) for o in owners):
+        raise ConfigError("[github] full_owners must be a list of strings")
+    mode = os.environ.get("ALETHEIA_MODE") or _typed(raw, "mode", str, "direct")
+    if mode not in MODES:
+        raise ConfigError(f"mode must be one of {', '.join(MODES)}, got {mode!r}")
+    m = tables["model"]
     cfg = Config(
         root=root,
-        memory=rel(raw.get("memory"), "memory"),
-        state=rel(raw.get("state"), ".aletheia"),
-        pinned=rel(raw.get("claims"), "claims.toml"),
-        mode=os.environ.get("ALETHEIA_MODE") or raw.get("mode", "direct"),
+        memory=rel(_typed(raw, "memory", str, "memory"), "memory"),
+        state=rel(_typed(raw, "state", str, ".aletheia"), ".aletheia"),
+        pinned=rel(_typed(raw, "claims", str, "claims.toml"), "claims.toml"),
+        mode=mode,
         transport=transport,
-        github_owner=raw.get("github", {}).get("owner", ""),
-        context=Context(fly_org=raw.get("fly", {}).get("org", ""),
-                        github_full_owners=list(raw.get("github", {}).get("full_owners", []))),
-        model=raw.get("model", {}).get("name", "opus"),
-        effort=raw.get("model", {}).get("effort", "high"),
-        model_cfg=dict(raw.get("model", {})),
-        auto_fix=bool(raw.get("fix", {}).get("auto", False)),
+        github_owner=_typed(tables["github"], "owner", str, "", "[github] "),
+        context=Context(fly_org=_typed(tables["fly"], "org", str, "", "[fly] "),
+                        github_full_owners=list(owners),
+                        supabase_full=_typed(tables["supabase"], "full", bool, False, "[supabase] ")),
+        model=_typed(m, "name", str, "opus", "[model] "),
+        effort=_typed(m, "effort", str, "high", "[model] "),
+        model_cfg=dict(m),
+        auto_fix=_typed(tables["fix"], "auto", bool, False, "[fix] "),
     )
     if not cfg.memory.is_dir():
         raise ConfigError(f"memory directory not found: {cfg.memory}")
@@ -81,51 +108,65 @@ def _clients(cfg: Config) -> dict:
             out[prov] = make_client(prov, cfg.mode, cfg.transport)
         except NoAccess as e:
             out[prov] = e
-        except ValueError as e:          # e.g. a base URL that is not an official host
+        except ValueError as e:          # e.g. a base URL that is not the provider's host
             out[prov] = NoAccess(f"{prov}: {e}")
     return out
 
 
-def gather(cfg: Config, runner) -> tuple[list[Claim], int]:
-    files = sorted(cfg.memory.glob("*.md"))
-    extracted, sent = (Extractor(runner, cfg.state / "claims-cache.json",
-                                         f"{cfg.model_cfg.get('backend', 'claude-code')}:{cfg.model}").extract(files)
-                       if runner else ([], 0))
-    claims: dict[str, Claim] = {}
+def _model_id(cfg: Config) -> str:
+    m = cfg.model_cfg
+    return ":".join(str(m.get(k, d)) for k, d in (("backend", "claude-code"), ("name", cfg.model),
+                                                   ("effort", cfg.effort), ("base_url", ""), ("connection", "")))
+
+
+def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int, int]:
+    """(claims, files sent to the model, ungrounded claims dropped)."""
+    ex = Extractor(runner, cfg.state / "claims-cache.json", _model_id(cfg)) if runner else None
+    extracted, sent = ex.extract(snaps) if ex else ([], 0)
+    claims: dict[tuple[str, int], Claim] = {}
     for c in extracted + load_pinned(cfg.pinned):   # pinned last: wins over the same extracted claim
         if c.provider == "github" and c.target.startswith("?/") and cfg.github_owner:
             # rebuild so the id is computed on the resolved target: the extracted claim and
             # a pinned copy of it must be the same claim
             c = replace(c, target=f"{cfg.github_owner}/{c.target[2:]}", id="")
-        claims[c.id] = c
-    return list(claims.values()), sent
+        # Keyed by id AND line: the same claim written on two lines is one finding, but
+        # both lines get checked and get a proposal. A pinned claim replaces its extracted
+        # copies wherever they were read.
+        if c.origin == "pinned":
+            claims = {k: v for k, v in claims.items() if k[0] != c.id}
+        claims[(c.id, c.line if c.origin == "model" else 0)] = c
+    return list(claims.values()), sent, ex.ungrounded if ex else 0
 
 
-def _still_said(cfg: Config, claim: dict) -> bool:
+def _still_said(cfg: Config, claim: dict, snaps: dict[str, Snapshot]) -> bool:
     """Deterministic check that memory still contains the line a claim was read from.
     A finding is "gone" only when the TEXT is gone, never because a model reading
-    skipped it."""
-    if claim.get("origin") == "pinned":
-        return any(c.id == claim["id"] for c in load_pinned(cfg.pinned))
-    f = cfg.memory / claim.get("source", "")
-    if not f.is_file():
-        return False
-    quote = (claim.get("quote") or "").strip()
-    return bool(quote) and quote in {ln.strip() for ln in f.read_text(encoding="utf-8").splitlines()}
+    skipped it. A pinned claim is still said while it is pinned, or while its line is."""
+    if claim.get("origin") == "pinned" and any(c.id == claim["id"] for c in load_pinned(cfg.pinned)):
+        return True
+    s = snaps.get(claim.get("source", ""))
+    quote = norm(claim.get("quote") or "")
+    return bool(s and quote) and quote in {norm(ln) for ln in s.lines}
 
 
 def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: bool = True) -> dict:
-    claims, sent = gather(cfg, runner)
+    ensure_dir(cfg.state)
+    reading = read_dir(cfg.memory)
+    snaps = {s.name: s for s in reading.snapshots}
+    claims, sent, ungrounded = gather(cfg, runner, reading.snapshots)
     clients = _clients(cfg)
     results = [(c, check(c, clients, cfg.context)) for c in claims]
 
     ledger = Ledger(cfg.state / "ledger.jsonl")
     opened, closed = 0, 0
-    current = {c.id: (c, v) for c, v in results}
+    current: dict[str, tuple[Claim, object]] = {}
     for c, v in results:
+        current.setdefault(c.id, (c, v))
         if v.status == CONTRADICTED and ledger.open(c.to_dict(), v.to_dict()):
             opened += 1
-    for i, f in ledger.state().items():
+        elif c.origin == "model":
+            ledger.seen(c.to_dict())
+    for i, f in list(ledger.state().items()):
         if f["status"] != "open":
             continue
         if i in current:
@@ -135,12 +176,17 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
             continue                      # still contradicted, or unverifiable this run: stays open
         if f["claim"].get("origin") != "pinned" and runner is None:
             continue                      # memory was not read this run: nothing to conclude
-        if not _still_said(cfg, f["claim"]):
+        if not _still_said(cfg, f["claim"], snaps):
             ledger.close(i, "claim-gone")
             closed += 1
 
     contradicted = [(c.to_dict(), v.to_dict()) for c, v in results if v.status == CONTRADICTED]
-    proposals = fix.propose(contradicted, runner if rewrite else None)
+    rewrite_error = ""
+    try:
+        proposals, dropped = fix.propose(contradicted, runner if rewrite else None)
+    except Exception as e:                # checks are done and recorded: report them anyway.
+        # Any backend failure (ours raise ModelError; a third-party runner may raise anything)
+        proposals, dropped, rewrite_error = [], [], f"{type(e).__name__}: {e}"
     fix.save(cfg.state / "proposals.json", proposals)
 
     applied, refused = [], []
@@ -158,16 +204,51 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
     run = {
         "at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "mode": cfg.mode,
-        "files": len(list(cfg.memory.glob("*.md"))),
+        "files": len(reading.snapshots),
+        "skipped": reading.skipped,
         "sent_to_model": sent,
+        "ungrounded": ungrounded,
         "results": [{"claim": c.to_dict(), "verdict": v.to_dict()} for c, v in results],
         "opened": opened, "closed": closed,
         "proposals": [p.__dict__ for p in proposals],
+        "dropped_rewrites": dropped, "rewrite_error": rewrite_error,
         "applied": applied, "refused": refused,
     }
-    cfg.state.mkdir(parents=True, exist_ok=True)
-    (cfg.state / "last-run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False))
+    write_atomic(cfg.state / "last-run.json", json.dumps(run, indent=1, ensure_ascii=False).encode())
     return run
+
+
+def outcome(run: dict) -> int:
+    """Exit status: 1 = memory contradicts the world; 3 = nothing was verified (no claim
+    confirmed or contradicted, a file skipped, or the rewrite step failed), so silence
+    is not a pass; 0 = every verifiable claim held."""
+    st = [r["verdict"]["status"] for r in run["results"]]
+    if CONTRADICTED in st:
+        return 1
+    if CONFIRMED not in st or run.get("skipped") or run.get("rewrite_error"):
+        return 3
+    return 0
+
+
+# ─── report: everything below prints untrusted text (memory, API answers) ──
+
+def shown(text: object) -> str:
+    """One visible line: control characters (terminal escapes, newlines) are spelled out,
+    never interpreted, so neither a file name nor an API field can forge the report."""
+    return "".join(ch if ch.isprintable() else f"\\x{ord(ch):02x}" if ord(ch) < 256 else f"\\u{ord(ch):04x}"
+                   for ch in str(text))
+
+
+def _ticks(t: str) -> int:
+    return max((len(m) for m in re.findall(r"`+", t)), default=0)
+
+
+def code(text: object) -> str:
+    """Inline code that its own content cannot close."""
+    t = shown(text)
+    ticks = "`" * (_ticks(t) + 1)
+    pad = " " if t.startswith("`") or t.endswith("`") else ""
+    return f"{ticks}{pad}{t}{pad}{ticks}"
 
 
 def report(run: dict) -> str:
@@ -177,28 +258,42 @@ def report(run: dict) -> str:
            f"{run['at']} · mode {run['mode']} · {run['files']} memory file(s) · {len(res)} claim(s) · "
            f"{len(by[CONTRADICTED])} contradicted · {len(by[UNVERIFIABLE])} unverifiable · "
            f"{len(by[CONFIRMED])} confirmed", ""]
+
+    def head(r):
+        c = r["claim"]
+        where = f"{c['source']}:{c['line']}" if c["line"] else c["source"]
+        return f"[{c['id']}] **{shown(c['kind'])}** {code(c['target'])} ({shown(where)}, {c['origin']})"
+
     if by[CONTRADICTED]:
         out.append("## Contradicted")
-        props = {p["source"] + ":" + str(p["line"]): p for p in run["proposals"]}
+        props = {f"{p['source']}:{p['line']}": p for p in run["proposals"]}
         for r in by[CONTRADICTED]:
             c, v = r["claim"], r["verdict"]
-            where = f"{c['source']}:{c['line']}" if c["line"] else c["source"]
-            out += [f"- **{c['kind']}** `{c['target']}` — memory says `{json.dumps(c['expected'])}` ({where}, {c['origin']})",
-                    f"  - observed: {v['observed']}", f"  - evidence: {', '.join(v['evidence'])}"]
+            out += [f"- {head(r)} — memory says {code(json.dumps(c['expected'], ensure_ascii=False))}",
+                    f"  - observed: {shown(v['observed'])}", f"  - evidence: {shown(', '.join(v['evidence']))}"]
             p = props.pop(f"{c['source']}:{c['line']}", None)
             if p:
+                fence = "`" * max(3, 1 + _ticks(shown(p["old"]) + " " + shown(p["new"])))
                 out += [f"  - proposed fix ({'APPLIED' if p['id'] in run['applied'] else 'not applied'}):",
-                        f"    ```diff\n    - {p['old']}\n    + {p['new']}\n    ```"]
+                        f"    {fence}diff\n    - {shown(p['old'])}\n    + {shown(p['new'])}\n    {fence}"]
         out.append("")
-    if by[UNVERIFIABLE]:
-        out.append("## Unverifiable (not findings: we could not see)")
-        out += [f"- {r['claim']['kind']} `{r['claim']['target']}` — {r['verdict']['observed']}" for r in by[UNVERIFIABLE]]
-        out.append("")
-    if by[CONFIRMED]:
-        out.append("## Confirmed")
-        out += [f"- {r['claim']['kind']} `{r['claim']['target']}` — {r['verdict']['observed']}" for r in by[CONFIRMED]]
-        out.append("")
+    for status, title in ((UNVERIFIABLE, "Unverifiable (not findings: we could not see)"), (CONFIRMED, "Confirmed")):
+        if by[status]:
+            out.append(f"## {title}")
+            for r in by[status]:
+                v = r["verdict"]
+                ev = f" ({shown(', '.join(v['evidence']))})" if v["evidence"] else ""
+                out.append(f"- {head(r)} — {shown(v['observed'])}{ev}")
+            out.append("")
+    notes = ([f"- skipped {shown(x)}" for x in run.get("skipped", [])]
+             + ([f"- {run['ungrounded']} claim(s) the model returned were not found on the line it cited, "
+                 "or did not name their subject there; dropped"] if run.get("ungrounded") else [])
+             + [f"- rewrite dropped: {shown(x)}" for x in run.get("dropped_rewrites", [])]
+             + ([f"- the rewrite step failed, no fixes proposed: {shown(run['rewrite_error'])}"]
+                if run.get("rewrite_error") else []))
+    if notes:
+        out += ["## Coverage notes"] + notes + [""]
     if run["refused"]:
-        out += ["## Fixes refused (file changed since the scan)"] + [f"- {x}" for x in run["refused"]] + [""]
+        out += ["## Fixes refused"] + [f"- {shown(x)}" for x in run["refused"]] + [""]
     out.append(f"ledger: {run['opened']} opened · {run['closed']} closed this run")
     return "\n".join(out) + "\n"

@@ -75,7 +75,7 @@ class DemoTest(Demo):
         exists = v[("fly.app.exists", "crumb-api")]
         machines = v[("fly.app.machines", "crumb-api")]
         self.assertEqual(exists["status"], CONTRADICTED)
-        self.assertIn('does not exist in org "personal"', exists["observed"])
+        self.assertIn('is not in org "personal"', exists["observed"])
         self.assertEqual(machines["status"], CONTRADICTED)
         self.assertNotIn("0 machine", machines["observed"])
         self.assertEqual(exists["evidence"][0], "GET /v1/apps/crumb-api → 404")
@@ -112,7 +112,7 @@ class DemoTest(Demo):
         original = self.shop.read_bytes()
         run = engine.scan(self.cfg, self.model, apply_fixes=True)
         text = self.shop.read_text().splitlines()
-        self.assertTrue(text[12].startswith('REWRITTEN: Fly app "crumb-api" does not exist'))
+        self.assertTrue(text[12].startswith('REWRITTEN: Fly app "crumb-api" is not in org'))
         self.assertIn('<!-- aletheia ', text[12])
         self.assertIn('was "- The shop API runs on Fly', text[12])
         self.assertEqual(text[11], "## Where things run")
@@ -141,16 +141,18 @@ class DemoTest(Demo):
         self.assertEqual(len(run["results"]), 8)
         self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 0)
 
-    def test_claims_under_an_unknown_source_are_not_cached_as_empty(self):
+    def test_the_source_is_the_file_read_not_what_the_model_says(self):
         class Misnamer(FakeModel):
             def __call__(self, prompt, schema):
                 out = super().__call__(prompt, schema)
                 for c in out.get("claims", []):
-                    c["source"] = "bakery.md"                 # a name that is no file in the batch
+                    c["source"] = "feedback_deploys.md"       # the model names another file
                 return out
         run = engine.scan(self.cfg, Misnamer(self.cfg.memory))
-        self.assertEqual(run["results"], [])
-        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 3)   # all re-read, none cached as "no claims"
+        self.assertEqual(len(run["results"]), 8)
+        self.assertEqual({r["claim"]["source"] for r in run["results"]},
+                         {"project_bakery_shop.md", "project_reading_notes.md"})
+        self.assertEqual(engine.scan(self.cfg, self.model)["sent_to_model"], 0)
 
     def test_closes_on_recheck(self):
         engine.scan(self.cfg, self.model)
@@ -260,7 +262,7 @@ class FixSafetyTest(Demo):
         c = {"id": "c-1", "source": "project_bakery_shop.md", "line": 13, "quote": "q"}
         v = {"observed": "o", "evidence": ["e"]}
         evil = lambda prompt, schema: {"rewrites": [{"id": "c-1", "new_line": "a\n# b"}]}
-        self.assertEqual(fix.propose([(c, v)], evil), [])
+        self.assertEqual(fix.propose([(c, v)], evil)[0], [])
 
     def test_marker_cannot_close_early(self):
         line = self.prop(old="has --> inside", new="n", evidence="GET /a--b → 404").marked("d")
@@ -295,14 +297,14 @@ class CheckerDisciplineTest(unittest.TestCase):
                                      "fly /v1/apps?org_slug=o": {"body": {"apps": []}}})
         ctx = Context(fly_org="o")
         self.assertEqual(check(self.claim("fly.app.exists", "a", "false"), {"fly": gone}, ctx).status, CONFIRMED)
-        two = FixtureClient("fly", {"fly /v1/apps/a": {"body": {}}, "fly /v1/apps/a/machines": {"body": [
+        two = FixtureClient("fly", {"fly /v1/apps/a": {"body": {"name": "a"}}, "fly /v1/apps/a/machines": {"body": [
             {"state": "started", "region": "GRU"}, {"state": "stopped", "region": "gru"}]}})
         self.assertEqual(check(self.claim("fly.app.machines", "a", "2"), {"fly": two}).status, CONFIRMED)
         self.assertEqual(check(self.claim("fly.app.machines", "a", {"started": 0}), {"fly": two}).status, CONTRADICTED)
         for bad in ({"running": 7}, {}, "many", True):
             self.assertEqual(check(self.claim("fly.app.machines", "a", bad), {"fly": two}).status, UNVERIFIABLE, bad)
         self.assertEqual(check(self.claim("fly.app.region", "a", "GRU"), {"fly": two}).status, CONFIRMED)
-        repo = FixtureClient("github", {"github /repos/o/r": {"body": {"visibility": "private"}}})
+        repo = FixtureClient("github", {"github /repos/o/r": {"body": {"full_name": "o/r", "visibility": "private"}}})
         self.assertEqual(check(self.claim("github.repo.visibility", "o/r", "Private"), {"github": repo}).status,
                          CONFIRMED)
 
@@ -362,7 +364,7 @@ class SecurityTest(unittest.TestCase):
                     "https://api.github.com.evil.example", "https://evil.example\\@api.github.com",
                     "https://user@api.github.com", "https://api.github.com:8443"):
             with self.assertRaises(ValueError, msg=bad):
-                safe_base(bad)
+                safe_base(bad, "api.github.com")
         os.environ["FLY_API_TOKEN"] = "secret"
         try:
             with self.assertRaises(ValueError):
@@ -382,7 +384,7 @@ class SecurityTest(unittest.TestCase):
         from aletheia import transport
         gw = "https://api.sprites.dev/v1/gateway"
         conn = {"id": "nsUO", "provider": "custom_api", "provider_account_name": "fly-readonly",
-                "gateway_base_url": f"{gw}/custom_api/nsUO"}
+                "base_api_url": "https://api.machines.dev", "gateway_base_url": f"{gw}/custom_api/nsUO"}
         seen = []
         real = transport.gateway_listing
         transport.gateway_listing = lambda g: seen.append(g) or self._listing(conn)
@@ -405,12 +407,29 @@ class SecurityTest(unittest.TestCase):
         from aletheia import transport
         real = transport.gateway_listing
         try:
-            for bad in ("https://evil.example/v1/gateway/x/y", "http://api.sprites.dev/v1/gateway/x/y",
-                        "https://api.sprites.dev/v1/oauth/connections", "https://api.sprites.dev/v1/gatewayX/y"):
-                conn = {"id": "c1", "provider": "custom_api", "gateway_base_url": bad}
+            gw = "https://api.sprites.dev/v1/gateway"
+            for bad in ("https://evil.example/v1/gateway/custom_api/c1", "http://api.sprites.dev/v1/gateway/custom_api/c1",
+                        "https://api.sprites.dev/v1/oauth/connections", "https://api.sprites.dev/v1/gatewayX/custom_api/c1",
+                        f"{gw}/custom_api/sibling",                    # another connector on the same gateway
+                        f"{gw}/custom_api/c1/..", f"{gw}/../oauth/connections", f"{gw}/custom_api/c1/x",
+                        f"{gw}/github/c1"):                            # route does not match the connector
+                conn = {"id": "c1", "provider": "custom_api", "base_api_url": "https://api.machines.dev",
+                        "gateway_base_url": bad}
                 transport.gateway_listing = lambda g, conn=conn: self._listing(conn)
                 with self.assertRaises(ValueError, msg=bad):
                     make_client("fly", "sprite", {"fly_connection": "c1"})
+            # a connector that does not serve this provider: a GitHub one, or a Custom API one
+            # pointed elsewhere, is refused for Fly (no silent "404 = absent" from the wrong API)
+            for wrong in ({"provider": "github"}, {"provider": "custom_api", "base_api_url": "https://api.github.com"},
+                          {"provider": "custom_api"}):
+                conn = {"id": "c1", "gateway_base_url": f"{gw}/{wrong['provider']}/c1", **wrong}
+                transport.gateway_listing = lambda g, conn=conn: self._listing(conn)
+                with self.assertRaises(NoAccess, msg=wrong):
+                    make_client("fly", "sprite", {"fly_connection": "c1"})
+            conn = {"id": "c1", "provider": "custom_api", "base_api_url": "https://api.machines.dev"}  # no URL listed
+            transport.gateway_listing = lambda g: self._listing(conn)
+            with self.assertRaises(NoAccess):                  # never assembled by hand
+                make_client("fly", "sprite", {"fly_connection": "c1"})
         finally:
             transport.gateway_listing = real
 
@@ -559,7 +578,7 @@ class SecurityTest(unittest.TestCase):
                 del os.environ["FLY_API_TOKEN"]
             v = run["results"][0]["verdict"]
             self.assertEqual(v["status"], UNVERIFIABLE)
-            self.assertIn("not an official API host", v["observed"])
+            self.assertIn("refusing base URL", v["observed"])
         finally:
             shutil.rmtree(tmp)
 

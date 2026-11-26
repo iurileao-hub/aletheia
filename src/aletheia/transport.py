@@ -3,31 +3,37 @@
 Three modes, same interface (``client.get(path) -> Response``):
 
   sprite   Running inside a Fly.io Sprite: requests go to the Sprites connector gateway
-           (``<gateway>/<provider>/<connection>/<path>``) with NO credentials. The gateway
-           identifies the Sprite and injects the provider's auth; the agent never holds a
-           token. This is the point of running Aletheia there: an auditor that reads your
-           infrastructure should not be able to leak the keys to it.
-  direct   Local development: official API hosts, token from an environment variable.
+           with NO credentials. The gateway identifies the Sprite and injects the
+           provider's auth; the agent never holds the token of what it audits. An auditor
+           that reads your infrastructure should not be able to leak the keys to it.
+  direct   Local development: each provider's official API host, token from an
+           environment variable.
   fixture  Recorded responses from a JSON file. Tests and the offline demo. A request
            with no recorded answer is "no access", never an invented 404.
 
 Rules that keep a token where it belongs:
-  - a base URL from config must be https on an official API host (env opt-in to override);
+  - each credential goes to its own provider's host only (a Fly token never to GitHub);
+    a different base needs ALETHEIA_ALLOW_CUSTOM_BASE=1, set on purpose by the user;
   - redirects are never followed (urllib would re-send Authorization to the new host);
-  - every path segment built from memory text is escaped.
-A missing credential, a network error or a timeout is not hidden: the checker turns it
-into an UNVERIFIABLE verdict that says what was missing.
+  - a token with whitespace or control characters is refused before any request, and the
+    error never repeats the value;
+  - every path segment built from memory text is escaped;
+  - in a Sprite, a connector is resolved from the gateway's own listing, must be the
+    provider it is used for, and its URL must be exactly ``<gateway>/<provider>/<id>``.
+A missing credential, a network error, a timeout or a truncated answer is not hidden: the
+checker turns it into an UNVERIFIABLE verdict that says what was missing.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,24 +44,32 @@ API_BASE = {
 }
 TOKEN_ENV = {"fly": "FLY_API_TOKEN", "github": "GITHUB_TOKEN", "supabase": "SUPABASE_ACCESS_TOKEN"}
 SPRITE_GATEWAY = "https://api.sprites.dev/v1/gateway"
-ALLOWED_HOSTS = {"api.machines.dev", "api.github.com", "api.supabase.com", "api.sprites.dev"}
+GATEWAY_HOST = "api.sprites.dev"
 ALLOW_ENV = "ALETHEIA_ALLOW_CUSTOM_BASE"
 CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,100}")
+MAX_BODY = 5_000_000
+# A connector serves a provider if it is that provider's native connector, or a Custom API
+# connector pointed at that provider's official host.
+NATIVE = {"fly": "fly", "github": "github", "supabase": None}
 
 
 class NoAccess(Exception):
     """The provider cannot be reached with what this run has (no token, no connection)."""
 
 
-def safe_base(url: str) -> str:
-    """Accept a base URL only on an official host. Characters that parsers disagree on
-    (backslash, userinfo, whitespace) are refused outright, not interpreted."""
+def _host(url: str) -> str | None:
+    return urllib.parse.urlsplit(url).hostname
+
+
+def safe_base(url: str, host: str) -> str:
+    """Accept a base URL only on the one host this credential belongs to. Characters that
+    parsers disagree on (backslash, userinfo, whitespace) are refused, not interpreted."""
     if os.environ.get(ALLOW_ENV) == "1":
         return url
     u = urllib.parse.urlsplit(url)
-    if (re.search(r"[\\@\s]", url) or u.scheme != "https" or u.hostname not in ALLOWED_HOSTS
+    if (not isinstance(url, str) or re.search(r"[\\@\s]", url) or u.scheme != "https" or u.hostname != host
             or u.port not in (None, 443) or u.query or u.fragment):
-        raise ValueError(f"refusing base URL {url!r}: not an official API host "
+        raise ValueError(f"refusing base URL {url!r}: not {host} "
                          f"(set {ALLOW_ENV}=1 to allow it on purpose)")
     return url
 
@@ -71,6 +85,7 @@ class Response:
     body: Any
     method: str
     path: str
+    headers: dict[str, str] = field(default_factory=dict)   # lower-cased names
 
     @property
     def evidence(self) -> str:
@@ -89,7 +104,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None   # surfaces as an HTTPError with the 3xx code; the checker sees "unexpected"
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def read_bounded(fh, limit: int | None = None) -> bytes:
+    """The body, or NoAccess: never more than the limit, never less than announced.
+    (``read(n)`` returns a short body silently when the peer hangs up early.)"""
+    limit = MAX_BODY if limit is None else limit
+    data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise NoAccess(f"response larger than {limit} bytes; not read")
+    announced = getattr(fh, "headers", None) and fh.headers.get("Content-Length")
+    if announced and announced.isdigit() and len(data) < int(announced):
+        raise NoAccess(f"response truncated ({len(data)} of {announced} bytes)")
+    return data
 
 
 class HttpClient(Client):
@@ -100,21 +128,23 @@ class HttpClient(Client):
         req = urllib.request.Request(self.base + path, headers={
             "Accept": "application/json", "User-Agent": "aletheia/0.1", **self.headers})
         try:
-            with _OPENER.open(req, timeout=20) as r:
-                status, raw = r.status, r.read()
+            with OPENER.open(req, timeout=20) as r:
+                status, hdrs, raw = r.status, dict(r.headers.items()), read_bounded(r)
         except urllib.error.HTTPError as e:
-            status, raw = e.code, e.read()
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise NoAccess(f"{self.provider}: network error ({getattr(e, 'reason', e)})") from e
+            status, hdrs = e.code, dict(e.headers.items()) if e.headers else {}
+            raw = read_bounded(e) if e.fp else b""
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+            # IncompleteRead, RemoteDisconnected, ...: a half answer is no answer
+            raise NoAccess(f"{self.provider}: network error ({type(e).__name__})") from None
         try:
             body = json.loads(raw) if raw else None
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             body = raw.decode("utf-8", "replace")[:500]
-        return Response(status, body, "GET", path)
+        return Response(status, body, "GET", path, {k.lower(): v for k, v in hdrs.items()})
 
 
 class FixtureClient(Client):
-    """Responses keyed by "<provider> <path>": {"status": 200, "body": {...}}."""
+    """Responses keyed by "<provider> <path>": {"status": 200, "body": {...}, "headers": {...}}."""
 
     def __init__(self, provider: str, data: dict, authenticated: bool = True):
         self.provider, self.data, self.authenticated = provider, data, authenticated
@@ -123,7 +153,8 @@ class FixtureClient(Client):
         hit = self.data.get(f"{self.provider} {path}")
         if hit is None:
             raise NoAccess(f"{self.provider}: the fixture has no recorded answer for GET {path}")
-        return Response(hit.get("status", 200), hit.get("body"), "GET", path)
+        return Response(hit.get("status", 200), hit.get("body"), "GET", path,
+                        {k.lower(): v for k, v in (hit.get("headers") or {}).items()})
 
 
 _LISTINGS: dict[str, dict] = {}
@@ -141,12 +172,24 @@ def gateway_listing(gateway: str) -> dict:
     return _LISTINGS[gateway]
 
 
+def _serves(c: dict, provider: str) -> bool:
+    if provider not in API_BASE:          # the model: any connector the user chose, except one
+        return not any(_serves(c, p) for p in API_BASE)   # that reaches audited infrastructure
+    if c.get("provider") == NATIVE[provider]:
+        return True
+    info = c.get("provider_info") if isinstance(c.get("provider_info"), dict) else {}
+    base = c.get("base_api_url") or info.get("base_api_url") or ""
+    return c.get("provider") == "custom_api" and isinstance(base, str) and _host(base) == _host(API_BASE[provider])
+
+
 def sprite_base(provider: str, conn: str, gateway: str) -> str:
     """Resolve a connector, by id or by name, to the base URL the gateway itself reports.
 
     Gateway URLs are discovered, never assembled: a Custom API connector for Fly lives under
-    ``custom_api/<id>``, not ``fly/<id>``. The reported URL is network text, so it must still be
-    an official https host and sit under this gateway's prefix."""
+    ``custom_api/<id>``, not ``fly/<id>``. The listing is network text, so the connector must
+    serve this provider (a "fly" connection that resolves to a GitHub connector is refused),
+    and its URL must be exactly ``<gateway>/<provider>/<id>``: no other connector, no dot
+    segments, nothing after."""
     found = [c for c in gateway_listing(gateway).get("connections") or []
              if isinstance(c, dict) and conn in (c.get("id"), c.get("provider_account_name"))]
     if not found:
@@ -155,11 +198,25 @@ def sprite_base(provider: str, conn: str, gateway: str) -> str:
     if len(found) > 1:
         raise NoAccess(f"{provider}: {len(found)} connectors answer to {conn!r}; use the connection id")
     c = found[0]
-    base = c.get("gateway_base_url") or f"{gateway}/{seg(str(c.get('provider')))}/{seg(str(c.get('id')))}"
-    base = safe_base(base).rstrip("/")
-    if not base.startswith(gateway + "/"):
-        raise ValueError(f"{provider}: gateway reported {base!r}, outside {gateway}/")
-    return base
+    if not _serves(c, provider):
+        raise NoAccess(f"{provider}: connector {conn!r} is a {c.get('provider')!r} connector, "
+                       f"not one for {provider}")
+    cid, cprov, base = c.get("id"), c.get("provider"), c.get("gateway_base_url")
+    if not (isinstance(cid, str) and CONNECTION.fullmatch(cid) and isinstance(cprov, str)
+            and CONNECTION.fullmatch(cprov) and isinstance(base, str)):
+        raise NoAccess(f"{provider}: the gateway listing for {conn!r} is malformed")
+    if base.rstrip("/") != f"{gateway}/{cprov}/{cid}":
+        raise ValueError(f"{provider}: gateway reported {base!r}, not {gateway}/{cprov}/{cid}")
+    return base.rstrip("/")
+
+
+def _token(provider: str) -> str:
+    token = os.environ.get(TOKEN_ENV[provider], "").strip()
+    body = token[len("FlyV1 "):] if token.startswith("FlyV1 ") else token
+    if token and (not body or any(ch.isspace() or not ch.isprintable() or ord(ch) > 126 for ch in body)):
+        raise NoAccess(f"{provider}: {TOKEN_ENV[provider]} contains whitespace or control characters; "
+                       "not sent (value not shown)")
+    return token
 
 
 def make_client(provider: str, mode: str, settings: dict | None = None) -> Client:
@@ -172,19 +229,19 @@ def make_client(provider: str, mode: str, settings: dict | None = None) -> Clien
         if not conn:
             raise NoAccess(f"{provider}: no Sprites connector configured "
                            f"(set {provider}_connection or ALETHEIA_{provider.upper()}_CONNECTION)")
-        if not CONNECTION.fullmatch(conn):
+        if not isinstance(conn, str) or not CONNECTION.fullmatch(conn):
             raise ValueError(f"{provider}: invalid connection name {conn!r}")
-        gateway = safe_base(settings.get("gateway", SPRITE_GATEWAY)).rstrip("/")
+        gateway = safe_base(settings.get("gateway", SPRITE_GATEWAY), GATEWAY_HOST).rstrip("/")
         return HttpClient(provider, sprite_base(provider, conn, gateway), {}, authenticated=True)
     if mode == "direct":
-        token = os.environ.get(TOKEN_ENV[provider])
+        token = _token(provider)
         if not token and provider != "github":
             raise NoAccess(f"{provider}: no {TOKEN_ENV[provider]} in the environment")
         # Fly tokens carry their own scheme ("FlyV1 fm2_..."); everything else is a bearer token.
-        scheme = "" if token and token.startswith("FlyV1 ") else "Bearer "
+        scheme = "" if token.startswith("FlyV1 ") else "Bearer "
         headers = {"Authorization": f"{scheme}{token}"} if token else {}
         if provider == "github":
             headers["X-GitHub-Api-Version"] = "2022-11-28"
-        return HttpClient(provider, safe_base(settings.get(f"{provider}_base", API_BASE[provider])), headers,
-                          authenticated=bool(token))
+        base = safe_base(settings.get(f"{provider}_base", API_BASE[provider]), _host(API_BASE[provider]))
+        return HttpClient(provider, base, headers, authenticated=bool(token))
     raise ValueError(f"unknown mode {mode!r}")

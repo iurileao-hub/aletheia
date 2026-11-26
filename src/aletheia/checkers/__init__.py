@@ -11,7 +11,10 @@ Every checker follows the same evidence discipline as the auditor it descends fr
 The third bucket is the important one. Absence observed without access is not absence
 in the world. "Does not exist" is only reported with POSITIVE evidence of absence: a
 complete listing of a scope the token is known to see (Fly: the apps of a declared
-organization; GitHub: an owner declared as fully visible; Supabase: the project list).
+organization; GitHub: an owner declared as fully visible, when the token's scopes do not
+contradict it; Supabase: the project list, when declared complete).
+An answer that lacks what the verdict needs (a missing field, a short listing) is
+unverifiable too: a malformed 200 is not evidence.
 """
 
 from __future__ import annotations
@@ -43,6 +46,16 @@ class Context:
     """What the person running Aletheia declares about the reach of their access."""
     fly_org: str = ""                                          # complete app listing comes from here
     github_full_owners: list[str] = field(default_factory=list)  # token sees every repo of these owners
+    supabase_full: bool = False      # the token's project list covers every project memory can name
+
+
+class BadTarget(ValueError):
+    """A target read from memory that is not looked up (not a valid name for the service)."""
+
+
+class BadEvidence(ValueError):
+    """The API answered, but not with what a verdict needs (missing field, wrong type,
+    incomplete listing). Never a verdict: unverifiable."""
 
 
 Checker = Callable[[Claim, Client, Context, Any], Verdict]
@@ -128,10 +141,10 @@ def check(claim: Claim, clients: dict[str, Client | NoAccess], ctx: Context | No
         return unverifiable(claim, str(client) if client else f"{claim.provider}: not configured")
     try:
         return fn(claim, client, ctx, expected)
-    except NoAccess as e:
+    except (NoAccess, BadTarget, BadEvidence) as e:
         return unverifiable(claim, str(e))
-    except ValueError as e:      # invalid target read from memory
-        return unverifiable(claim, str(e))
+    except Exception as e:       # a checker bug must not take the scan down, nor print a value
+        return unverifiable(claim, f"checker error ({type(e).__name__})")
 
 
 from . import fly, github, supabase  # noqa: E402,F401  (register the checkers)
