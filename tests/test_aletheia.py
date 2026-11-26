@@ -54,7 +54,8 @@ class FakeModel:
 class Demo(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        shutil.copytree(DEMO, self.tmp / "demo", ignore=shutil.ignore_patterns(".aletheia"))
+        # the shipped demo/claims.toml is for people trying it offline; tests pin their own
+        shutil.copytree(DEMO, self.tmp / "demo", ignore=shutil.ignore_patterns(".aletheia", "claims.toml"))
         self.cfg = engine.load_config(self.tmp / "demo" / "aletheia.toml")
         self.model = FakeModel(self.cfg.memory)
         self.shop = self.cfg.memory / "project_bakery_shop.md"

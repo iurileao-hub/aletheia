@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         for k in ("ALETHEIA_ALLOW_CUSTOM_BASE", "ALETHEIA_MODE", "FLY_API_TOKEN", "GITHUB_TOKEN"):
             os.environ.pop(k, None)
         self.tmp = Path(tempfile.mkdtemp())
-        shutil.copytree(DEMO, self.tmp / "demo", ignore=shutil.ignore_patterns(".aletheia"))
+        shutil.copytree(DEMO, self.tmp / "demo", ignore=shutil.ignore_patterns(".aletheia", "claims.toml"))
         self.cfg = engine.load_config(self.tmp / "demo" / "aletheia.toml")
         self.mem = self.cfg.memory
         self.shop = self.mem / "project_bakery_shop.md"
@@ -536,6 +536,17 @@ class CliTest(Base):
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\n## Confirmed", text)
         self.assertIn("``a`b``", text)
+
+
+class ShippedDemoTest(unittest.TestCase):
+    def test_offline_no_model_run_shows_the_pinned_claims(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        shutil.copytree(DEMO, tmp / "demo", ignore=shutil.ignore_patterns(".aletheia"))
+        run = engine.scan(engine.load_config(tmp / "demo" / "aletheia.toml"), None)
+        self.assertEqual(sorted((r["claim"]["target"], r["verdict"]["status"]) for r in run["results"]),
+                         [("crumb-api", CONTRADICTED), ("mara-bakes/crumb", CONTRADICTED)])
+        self.assertEqual(engine.outcome(run), 1)
 
 
 class StateTest(Base):
