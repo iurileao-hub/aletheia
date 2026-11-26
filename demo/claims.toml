@@ -1,0 +1,18 @@
+# Pinned claims: checked on every run, without the model (`aletheia pin <id>` appends here).
+# These two are what the demo memory says on project_bakery_shop.md lines 13 and 16.
+
+[[claim]]
+kind = "fly.app.exists"
+target = "crumb-api"
+expected = true
+source = "project_bakery_shop.md"
+line = 13
+quote = "- The shop API runs on Fly as `crumb-api` in `gru`, scaled to zero (0 machines started)."
+
+[[claim]]
+kind = "github.repo.visibility"
+target = "mara-bakes/crumb"
+expected = "private"
+source = "project_bakery_shop.md"
+line = 16
+quote = "- Code lives in `mara-bakes/crumb` (private: it has the supplier price list)."

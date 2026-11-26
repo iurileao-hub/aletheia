@@ -22,62 +22,107 @@ memory/*.md ──► model READS: typed claims ──► API JUDGES: verdict �
 
 **The model reads; the API judges.** A model is good at turning prose into structured
 claims and bad at being the source of truth about your infrastructure. So the model only
-does the reading (with no tools at all, and schema-validated output), and every verdict
+reads (no tools at all, schema-validated output, one file per call), and every verdict
 comes from an API call whose request and status code are printed as evidence.
 
+**Nothing the model says is taken as given.** Each claim must quote a line that is really
+in the file, and the claim's subject must be written on that line; the stored quote and
+line number come from the file, never from the model. A rewrite must be exactly one line
+that still names the subject. A claim that fails these checks is dropped and counted in
+the report. One thing no deterministic check can catch is a model that misreads a value
+(takes "private" for "public"). That is why every verdict carries its evidence and fixes
+are proposed by default.
+
 **Three verdicts, not two.** `confirmed`, `contradicted`, or `unverifiable`. A 404 may only
-mean "this token cannot see it"; a missing credential means "we could not look". Those are
-*unverifiable*, never *contradicted*: absence observed without access is not absence in the
-world. "Does not exist" needs positive evidence: the complete app list of a Fly organization
-you declare, or a GitHub owner you declare your token sees in full.
+mean "this token cannot see it"; a missing credential means "we could not look"; a 200
+without the field we need is not evidence. Those are *unverifiable*, never *contradicted*.
+"Does not exist" needs positive evidence: the complete app list of a Fly organization you
+declare, a GitHub owner you declare your token sees in full (and whose token scopes do not
+say otherwise), or a Supabase project list you declare complete.
 
 **Propose by default, fix on request.** For each contradicted line, Aletheia proposes the
 corrected line. With `--apply` (or `[fix] auto = true`) it rewrites the line itself and
 leaves a marker with the old text and the evidence. Applying is compare-and-swap: if the
-line changed since the scan, the fix is refused, not forced.
+line changed since the scan, the fix is refused. `aletheia apply` re-checks the claim
+against the API before writing a saved proposal, because the world may have changed back.
 
-**From reading to declaring.** A claim that matters can be *pinned* (`aletheia pin <id>`):
-it is then checked on every run without the model. This mirrors the auditor in
-[daemon-kernel](https://github.com/iurileao-hub/daemon-kernel), where a finding confirmed
-by the model becomes a deterministic invariant.
+**From reading to declaring.** A claim that matters can be *pinned* (`aletheia pin <id>`;
+ids are printed in the report): it is then checked on every run without the model. This
+mirrors the auditor in [daemon-kernel](https://github.com/iurileao-hub/daemon-kernel),
+where a finding confirmed by the model becomes a deterministic invariant.
 
 ## Why it runs on a Sprite
 
-Inside a Fly.io Sprite, Aletheia talks to Fly, GitHub and Supabase through Sprites
-connectors. The gateway injects credentials; **the Sprite never holds a token**. An
-auditor that can read your whole infrastructure is exactly the kind of process that
-should not be able to leak the keys to it.
+Inside a Fly.io Sprite, every API call goes through the Sprites connector gateway, which
+injects the credential. The Sprite holds no token for what it audits. An auditor that can
+read your whole infrastructure is exactly the kind of process that should not be able to
+leak the keys to it.
+
+What we run and recommend:
+
+| Service | Connector | Credential behind it | Path policy |
+|---|---|---|---|
+| Fly.io | Custom API → `api.machines.dev` | `fly tokens create readonly` (read-only org token) | `/v1/apps*` |
+| GitHub | GitHub (OAuth), or Custom API → `api.github.com` | for private repos without write access: a fine-grained token with *Metadata: read* only | `/repos/*` |
+| Claude (the reader) | Anthropic | your API key | `/v1/messages*` |
+
+Connector policies filter paths, not HTTP methods, so the token itself must be read-only:
+that is the difference between an auditor and something that can change what it audits.
+Supabase is checked in `direct` mode only: its management token gives full access to the
+account, and we would rather not put that behind an auditor.
+
+Claude Code reaches the model through the Anthropic connector with no key in the Sprite:
+
+```bash
+export ANTHROPIC_BASE_URL="$(curl -s https://api.sprites.dev/v1/gateway/list \
+  | python3 -c 'import json,sys; print([c["gateway_base_url"] for c in json.load(sys.stdin)["connections"] if c["provider"] == "anthropic"][0])')"
+export ANTHROPIC_API_KEY=placeholder-the-gateway-injects-the-real-one
+aletheia scan
+```
 
 ## Try it offline
 
 ```bash
 uv venv && uv pip install -e .
-cd demo && ../.venv/bin/aletheia scan        # needs the `claude` CLI for extraction
-../.venv/bin/aletheia scan --no-model        # pinned claims only
+cd demo && ../.venv/bin/aletheia scan --no-model   # the two pinned claims, no model, no account
+../.venv/bin/aletheia scan                         # full read; needs the `claude` CLI
 ```
 
 The demo memory is fictional (a bakery's web shop) and every API answer it uses is
 recorded in `demo/fixtures/world.json`; a request with no recorded answer is reported as
-"no access", never as a 404. Sample result:
+"no access", never as a 404. An excerpt of a real run:
 
 ```
-- fly.app.exists `crumb-api` — memory says `true` (project_bakery_shop.md:13)
-  - observed: Fly app "crumb-api" does not exist in org "personal"
-  - evidence: GET /v1/apps/crumb-api → 404, GET /v1/apps?org_slug=personal → 200 (1 apps, "crumb-api" not among them)
-  - proposed fix:
-    - - The shop API runs on Fly as `crumb-api` in `gru`, scaled to zero (0 machines started).
-    + - The shop API does not run on Fly: there is no `crumb-api` app in the `personal` org.
-- github.repo.visibility `mara-bakes/crumb` — memory says `"private"`
+11 claim(s) · 6 contradicted · 0 unverifiable · 5 confirmed
+
+## Contradicted
+- [c-80b39fbca8] **supabase.project.status** `crumb-prod` (project_bakery_shop.md:15, model) — memory says `"active"`
+  - observed: Supabase project "crumb-prod" is paused (INACTIVE)
+  - evidence: GET /v1/projects → 200
+  - proposed fix (not applied):
+    - - Database: Supabase project `crumb-prod`, active, in sa-east-1.
+    + - Database: Supabase project `crumb-prod`, paused (inactive), in sa-east-1.
+- [c-39d2cbb2e7] **github.repo.visibility** `mara-bakes/crumb` (project_bakery_shop.md:16, pinned) — memory says `"private"`
   - observed: "mara-bakes/crumb" is public
-    + - Code lives in `mara-bakes/crumb` (public, even though it has the supplier price list).
+  - evidence: GET /repos/mara-bakes/crumb → 200
+  - proposed fix (not applied):
+    - - Code lives in `mara-bakes/crumb` (private: it has the supplier price list).
+    + - Code lives in `mara-bakes/crumb` (public, though it has the supplier price list).
+
+## Confirmed
+- [c-bd71f6d7e1] **github.repo.archived** `mara-bakes/reading-notes` (project_reading_notes.md:12, model) — "mara-bakes/reading-notes" is archived (GET /repos/mara-bakes/reading-notes → 200)
 ```
 
 ## Configuration
 
 ```toml
 memory = "memory"            # the agent's memory files (*.md)
-mode = "direct"              # sprite | direct | fixture
+mode = "sprite"              # sprite | direct | fixture
 claims = "claims.toml"       # pinned claims, checked without the model
+
+[transport]                  # sprite mode: connectors by id or by name
+fly_connection = "fly-readonly"
+github_connection = "you"
 
 [fly]
 org = "personal"             # absence on Fly is proven against this org's app list
@@ -86,13 +131,37 @@ org = "personal"             # absence on Fly is proven against this org's app l
 owner = "you"                # fills in "?/repo" when memory names a repo without its owner
 full_owners = ["you"]        # your token sees every repo of these owners: a 404 there means absent
 
+[supabase]
+full = false                 # true: the token's project list is every project memory can name
+
+[model]
+backend = "claude-code"      # or "openai-compatible" (any /chat/completions provider)
+name = "opus"
+effort = "high"
+# openai-compatible: base_url + api_key_env (an ALETHEIA_MODEL_* variable),
+# or, in a Sprite, connection = "<model connector>" (+ base_path)
+
 [fix]
 auto = false                 # true = rewrite contradicted lines with a marker
 ```
 
 In `direct` mode tokens come from `FLY_API_TOKEN`, `GITHUB_TOKEN` and
-`SUPABASE_ACCESS_TOKEN`. Requests only go to the official API hosts, redirects are never
-followed, and targets read from memory are validated and escaped before they reach a URL.
+`SUPABASE_ACCESS_TOKEN`, and each goes only to its own provider's API host.
+
+Exit status: `0` every verifiable claim held · `1` memory contradicts the world ·
+`2` usage or configuration error · `3` nothing was verified (a skipped file, a failed
+rewrite step, or no claim confirmed), so silence is never a pass.
+
+## Trust boundaries
+
+Memory files, model answers and API responses are untrusted: memory can carry a prompt
+injection, a model can misattribute, an API can answer something unexpected. Aletheia
+grounds every claim in the file, refuses symlinked or oversized memory files, validates
+every answer before it becomes a verdict, never follows redirects, escapes everything it
+prints, and keeps its state (`.aletheia/`, private to you) without following links.
+
+The config file is trusted like a Makefile: it decides where memory is read and which
+model receives it. Read an `aletheia.toml` you did not write before you run it.
 
 ## What it checks today
 
@@ -104,13 +173,18 @@ followed, and targets read from memory are validated and escaped before they rea
 
 ## Origin
 
-Built during Fly.io Hacksgiving (November 2026). It was born from a real failure: a
-long-running personal agent stated with confidence that an app was running on Fly. It
-had been deleted months earlier; the memory only said "scaled to zero". The agent's own
-auditor could not have caught it, because it only looks inside the machine. Aletheia is
-the outward-looking half. The analogy that shaped it comes from medicine: *medication
-reconciliation*, checking the chart against what the patient actually takes, at every
-transition of care.
+Built during Fly.io Hacksgiving (November 2026), from a real failure with a twist. A
+long-running personal agent said an app was on Fly. Its human corrected it: the app had
+been deleted months earlier, and the memory was updated to say so. When Aletheia made its
+first live call through a Sprites connector, the Fly API answered that the app exists,
+suspended, with no machines. The agent had been right; the correction was wrong, and the
+memory held it as fact. Two confident sources, one wrong answer, caught by the first
+question asked of the world itself.
+
+The agent's own auditor could not have caught it, because it only looks inside the
+machine. Aletheia is the outward-looking half. The analogy that shaped it comes from
+medicine: *medication reconciliation*, checking the chart against what the patient
+actually takes, at every transition of care.
 
 ## License
 
