@@ -454,13 +454,13 @@ class SecurityTest(unittest.TestCase):
                             "target": "api", "expected": True}]}
         seen = []
         base = self._chat_server("```json\n" + json.dumps(good) + "\n```", seen)
-        os.environ["TEST_MODEL_KEY"] = "k-123"
+        os.environ["ALETHEIA_MODEL_TEST"] = "k-123"
         try:
             run = make_runner({"backend": "openai-compatible", "name": "some/model",
-                               "base_url": base, "api_key_env": "TEST_MODEL_KEY"}, "direct", {})
+                               "base_url": base, "api_key_env": "ALETHEIA_MODEL_TEST"}, "direct", {})
             self.assertEqual(run("read this", CLAIMS_SCHEMA), good)
         finally:
-            del os.environ["TEST_MODEL_KEY"]
+            del os.environ["ALETHEIA_MODEL_TEST"]
         path, auth, body = seen[0]
         self.assertEqual((path, auth, body["model"]), ("/v1/chat/completions", "Bearer k-123", "some/model"))
         self.assertEqual(body["response_format"]["json_schema"]["schema"], CLAIMS_SCHEMA)
@@ -489,6 +489,10 @@ class SecurityTest(unittest.TestCase):
                          "api_key": "sk-oops"}, "direct", {})
         with self.assertRaises(ValueError):
             make_runner({"backend": "gpt-magic"}, "direct", {})
+        for name in ("GITHUB_TOKEN", "FLY_API_TOKEN", "HOME", "OPENROUTER_API_KEY"):
+            with self.assertRaises(ValueError, msg=name):   # only a key exported for this purpose is sent
+                make_runner({"backend": "openai-compatible", "name": "m", "base_url": "https://x.example/v1",
+                             "api_key_env": name}, "direct", {})
         real = transport.gateway_listing
         transport.gateway_listing = lambda g: {"connections": [{
             "id": "o1", "provider": "ollama", "gateway_base_url": f"{g}/ollama/o1"}]}
@@ -497,6 +501,10 @@ class SecurityTest(unittest.TestCase):
                                "base_path": "/v1"}, "sprite", {})
             self.assertEqual(run.endpoint, "https://api.sprites.dev/v1/gateway/ollama/o1/v1/chat/completions")
             self.assertEqual(run.headers, {})
+            for bad in ("../custom_api/fly1", "v1/..", "v1/./x", "v1%2F..", "v1?x=1", "v1#x", "v 1"):
+                with self.assertRaises(ValueError, msg=bad):
+                    make_runner({"backend": "openai-compatible", "name": "m", "connection": "o1",
+                                 "base_path": bad}, "sprite", {})
         finally:
             transport.gateway_listing = real
 
