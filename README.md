@@ -53,8 +53,7 @@ against the API before writing a saved proposal, because the world may have chan
 
 **From reading to declaring.** A claim that matters can be *pinned* (`aletheia pin <id>`;
 ids are printed in the report): it is then checked on every run without the model. This
-mirrors the auditor in [daemon-kernel](https://github.com/iurileao-hub/daemon-kernel),
-where a finding confirmed by the model becomes a deterministic invariant.
+mirrors the auditor of the personal agent Aletheia grew out of (not public), where a finding confirmed by the model becomes a deterministic invariant.
 
 ## Why it runs on a Sprite
 
