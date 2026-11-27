@@ -5,7 +5,7 @@
 *ἀλήθεια: truth, literally "what has not fallen into forgetting".*
 
 **Live:** https://aletheia-brjh5.sprites.app checks the demo memory against Fly and GitHub when you visit. The
-Sprite sleeps when idle; right after a wake its network and connectors are slow for a minute or two, so the first
+Sprite sleeps when idle; right after a wake its network can take a few minutes to come back, so the first
 visit shows the previous result, with its time, while it checks again. **Demo video (2 min):** VIDEO_LINK
 
 A coding agent that works with you for months writes things down: "the API runs on Fly,
