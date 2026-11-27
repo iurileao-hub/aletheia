@@ -18,6 +18,7 @@ import html
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -36,6 +37,8 @@ ALETHEIA = shutil.which("aletheia") or str(Path.home() / ".local/bin/aletheia") 
 
 _lock = threading.Lock()
 _last: dict = {"at": 0.0, "took": 0.0, "report": None, "error": None}
+_run: dict = {"proc": None, "wall0": 0.0, "mono0": 0.0, "stale": False}
+SLEPT = 30   # s of wall time the monotonic clock did not see: the Sprite slept during this check
 
 
 def _prepare() -> None:
@@ -53,23 +56,61 @@ def _model_env() -> dict:
     return dict(os.environ, ANTHROPIC_BASE_URL=base, ANTHROPIC_API_KEY="placeholder-the-gateway-injects-the-real-one")
 
 
-def _check() -> None:
-    t0 = time.time()
+def _slept() -> bool:
+    """True when the running check crossed a Sprite sleep. A sleeping Sprite is frozen, not stopped: on waking,
+    the wall clock jumps ahead while the monotonic clock does not, and an in-flight check resumes with dead
+    connections. Such a check is thrown away and run again."""
+    return (time.time() - _run["wall0"]) - (time.monotonic() - _run["mono0"]) > SLEPT
+
+
+def _kill(p: subprocess.Popen) -> None:
+    """The whole process group, so no child holds the pipes open."""
     try:
-        p = subprocess.run([ALETHEIA, "scan", "--json"], cwd=WORK, env=_model_env(),
-                           capture_output=True, text=True, timeout=180)
-        if p.returncode not in (0, 1, 3):
-            raise RuntimeError(f"aletheia exited with {p.returncode}")
-        _last.update(report=json.loads(p.stdout), error=None)
-    except Exception as e:  # the page keeps the previous result and says the check failed
-        _last["error"] = type(e).__name__
-    _last.update(at=time.time(), took=time.time() - t0)
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _check() -> None:
+    for _ in range(3):
+        _run.update(wall0=time.time(), mono0=time.monotonic(), stale=False)
+        try:
+            p = subprocess.Popen([ALETHEIA, "scan", "--json"], cwd=WORK, env=_model_env(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            _run["proc"] = p
+            try:
+                out, _ = p.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                _kill(p)
+                p.communicate()
+                raise
+            if _run["stale"] or _slept():
+                continue
+            if p.returncode not in (0, 1, 3):
+                raise RuntimeError(f"aletheia exited with {p.returncode}")
+            _last.update(report=json.loads(out), error=None)
+        except Exception as e:  # the page keeps the previous result and says the check failed
+            if _run["stale"] or _slept():
+                continue
+            _last["error"] = type(e).__name__
+        finally:
+            _run["proc"] = None
+        break
+    else:
+        _last["error"] = "SpriteSlept"
+    _last.update(at=time.time(), took=time.monotonic() - _run["mono0"])   # monotonic: a sleep is not work
 
 
 def current() -> dict:
     """The last check, and whether a new one is running. A stale visit starts one in the background, so
     the visitor sees the previous result at once and the page reloads itself when the new one is due."""
+    if _lock.locked() and _slept():   # the visit that wakes the Sprite: kill the frozen check, it starts over
+        _run["stale"] = True
+        if (p := _run["proc"]) is not None:
+            _kill(p)
     if time.time() - _last["at"] >= MIN_INTERVAL and _lock.acquire(blocking=False):
+        _run.update(wall0=time.time(), mono0=time.monotonic(), stale=False)
+
         def run():
             try:
                 _check()
