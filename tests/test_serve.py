@@ -100,6 +100,33 @@ exit 1
         self.assertEqual(self.n_calls(), 1)
         self.assertLess(self.serve._last["took"], 5)
 
+    def test_waits_for_the_network_after_a_wake(self):
+        os.environ["FAKE_SLEEP"] = "0"
+        tries = []
+
+        def flaky():
+            tries.append(1)
+            if len(tries) < 3:
+                raise OSError("network is unreachable")
+            return dict(os.environ)
+        self.serve._model_env = flaky
+        self.serve.NET_RETRY = 0.05
+        self.serve.current()
+        self.wait_done()
+        self.assertEqual(len(tries), 3)
+        self.assertIsNone(self.serve._last["error"])
+        self.assertEqual(self.serve._last["report"], REPORT)
+
+    def test_gives_up_when_the_network_never_comes(self):
+        def down():
+            raise OSError("network is unreachable")
+        self.serve._model_env = down
+        self.serve.NET_RETRY, self.serve.NET_WAIT = 0.05, 0.3
+        self.serve.current()
+        self.wait_done()
+        self.assertEqual(self.serve._last["error"], "OSError")
+        self.assertEqual(self.n_calls(), 0)
+
     def tearDown(self):
         os.environ.pop("FAKE_SLEEP", None)
 

@@ -39,6 +39,7 @@ _lock = threading.Lock()
 _last: dict = {"at": 0.0, "took": 0.0, "report": None, "error": None}
 _run: dict = {"proc": None, "wall0": 0.0, "mono0": 0.0, "stale": False}
 SLEPT = 30   # s of wall time the monotonic clock did not see: the Sprite slept during this check
+NET_WAIT, NET_RETRY = 90, 3   # s: how long to wait for the network after a wake, and between tries
 
 
 def _prepare() -> None:
@@ -49,8 +50,17 @@ def _prepare() -> None:
         shutil.copytree(HERE / "memory", WORK / "memory")
 
 
+def _log(msg: str) -> None:
+    """One line per event in the page's own log, so a wake-up can be read afterwards. No visitor data."""
+    try:
+        with open(WORK / "page.log", "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} mono={time.monotonic():.1f} {msg}\n")
+    except OSError:
+        pass
+
+
 def _model_env() -> dict:
-    with urllib.request.urlopen(GATEWAY_LIST, timeout=20) as r:
+    with urllib.request.urlopen(GATEWAY_LIST, timeout=8) as r:
         conns = json.load(r)["connections"]
     base = next(c["gateway_base_url"] for c in conns if c["provider"] == "anthropic")
     return dict(os.environ, ANTHROPIC_BASE_URL=base, ANTHROPIC_API_KEY="placeholder-the-gateway-injects-the-real-one")
@@ -71,11 +81,28 @@ def _kill(p: subprocess.Popen) -> None:
         pass
 
 
+def _wait_network() -> dict:
+    """Right after a Sprite wakes, the process runs before the network is back. Retry the gateway for a while
+    instead of failing the first check of every visit that wakes the Sprite."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            env = _model_env()
+            if time.monotonic() - t0 > 1:
+                _log(f"network back after {time.monotonic() - t0:.1f} s")
+            return env
+        except Exception as e:
+            _log(f"gateway not reachable yet: {type(e).__name__}: {e}")
+            if time.monotonic() - t0 > NET_WAIT:
+                raise
+            time.sleep(NET_RETRY)
+
+
 def _check() -> None:
     for _ in range(3):
         _run.update(wall0=time.time(), mono0=time.monotonic(), stale=False)
         try:
-            p = subprocess.Popen([ALETHEIA, "scan", "--json"], cwd=WORK, env=_model_env(),
+            p = subprocess.Popen([ALETHEIA, "scan", "--json"], cwd=WORK, env=_wait_network(),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
             _run["proc"] = p
             try:
@@ -93,12 +120,14 @@ def _check() -> None:
             if _run["stale"] or _slept():
                 continue
             _last["error"] = type(e).__name__
+            _log(f"check failed: {type(e).__name__}: {e}")
         finally:
             _run["proc"] = None
         break
     else:
         _last["error"] = "SpriteSlept"
     _last.update(at=time.time(), took=time.monotonic() - _run["mono0"])   # monotonic: a sleep is not work
+    _log(f"check done in {_last['took']:.1f} s, error={_last['error']}")
 
 
 def current() -> dict:
