@@ -180,11 +180,12 @@ def render(state: dict) -> str:
         return (f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="12"><title>Aletheia</title>'
                 f'<body style="background:#101214;color:#e4e6e8;font:18px system-ui;padding:40px">'
                 f'Aletheia just woke up and is running its first check against the live APIs. '
-                f'This page reloads in a few seconds.</body>')
+                f'Right after a wake this takes a minute or two; this page reloads by itself.</body>')
     when = datetime.fromtimestamp(state["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     ago = int(time.time() - state["at"])
     refresh = '<meta http-equiv="refresh" content="12">' if state["checking"] else ""
-    running = ('<p class="run">Checking now, against the live APIs. This page reloads in a few seconds.</p>'
+    running = ('<p class="run">Checking now, against the live APIs. Right after the Sprite wakes this takes a minute '
+               'or two (its network comes back first); this page reloads by itself.</p>'
                if state["checking"] else "")
     err = f'<p class="err">The last check failed ({E(state["error"])}); showing the one before it.</p>' if state["error"] else ""
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
