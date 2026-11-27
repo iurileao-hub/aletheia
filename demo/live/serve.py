@@ -39,6 +39,7 @@ _lock = threading.Lock()
 _last: dict = {"at": 0.0, "took": 0.0, "report": None, "error": None}
 _run: dict = {"proc": None, "wall0": 0.0, "mono0": 0.0, "stale": False}
 SLEPT = 30   # s of wall time the monotonic clock did not see: the Sprite slept during this check
+PROBE = False   # set when run as the service: log per-family connect times while the network is not back
 NET_WAIT, NET_RETRY = 90, 3   # s: how long to wait for the network after a wake, and between tries
 
 
@@ -81,6 +82,23 @@ def _kill(p: subprocess.Popen) -> None:
         pass
 
 
+def _probe() -> None:
+    """Diagnostic for slow wakes: time TCP + TLS to the gateway over IPv4 and IPv6 separately, into page.log."""
+    import socket
+    import ssl
+    host = "api.sprites.dev"
+    for fam, name in ((socket.AF_INET, "v4"), (socket.AF_INET6, "v6")):
+        t0 = time.monotonic()
+        try:
+            addr = socket.getaddrinfo(host, 443, fam, socket.SOCK_STREAM)[0][4][0]
+            with socket.create_connection((addr, 443), timeout=5) as raw:
+                with ssl.create_default_context().wrap_socket(raw, server_hostname=host):
+                    pass
+            _log(f"probe {name} {addr}: ok in {time.monotonic() - t0:.2f} s")
+        except Exception as e:
+            _log(f"probe {name}: {type(e).__name__}: {e} after {time.monotonic() - t0:.2f} s")
+
+
 def _wait_network() -> dict:
     """Right after a Sprite wakes, the process runs before the network is back. Retry the gateway for a while
     instead of failing the first check of every visit that wakes the Sprite."""
@@ -93,6 +111,8 @@ def _wait_network() -> dict:
             return env
         except Exception as e:
             _log(f"gateway not reachable yet: {type(e).__name__}: {e}")
+            if PROBE:
+                _probe()
             if time.monotonic() - t0 > NET_WAIT:
                 raise
             time.sleep(NET_RETRY)
@@ -247,5 +267,6 @@ class Page(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    PROBE = True
     _prepare()
     ThreadingHTTPServer(("0.0.0.0", PORT), Page).serve_forever()
