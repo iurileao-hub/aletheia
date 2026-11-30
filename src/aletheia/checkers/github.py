@@ -67,7 +67,7 @@ def repo_exists(claim: Claim, client: Client, ctx: Context, expected: bool):
         return unverifiable(claim, why, ev)
     exists = body is not None
     return verdict(claim, exists == expected,
-                   f'GitHub repository "{claim.target}" exists' if exists else _absent(claim), ev)
+                   f'GitHub repository "{claim.target}" exists' if exists else _absent(claim), ev, actual=exists)
 
 
 def _field(name: str, kind: type, describe, norm=lambda v: v):
@@ -80,7 +80,7 @@ def _field(name: str, kind: type, describe, norm=lambda v: v):
         value = body.get(name)
         if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
             raise BadEvidence(f'GitHub did not report "{name}" for "{claim.target}"')
-        return verdict(claim, norm(value) == expected, describe(claim.target, value), ev)
+        return verdict(claim, norm(value) == expected, describe(claim.target, value), ev, actual=norm(value))
     return fn
 
 

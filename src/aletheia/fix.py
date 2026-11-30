@@ -164,7 +164,8 @@ def _read_nofollow(f: Path) -> bytes:
         os.close(fd)
 
 
-def apply(memory: Path, history: Path, p: Proposal, day: str | None = None) -> None:
+def apply(memory: Path, history: Path, p: Proposal, day: str | None = None) -> int:
+    """Write the fix; returns the 1-based line it was written on (the line may have moved)."""
     day = day or datetime.now().strftime("%Y-%m-%d")
     mem = memory.resolve()
     f = (memory / str(p.source)).resolve()           # "../x.md", "/etc/x.md", "sub/x.md": parent check
@@ -206,6 +207,7 @@ def apply(memory: Path, history: Path, p: Proposal, day: str | None = None) -> N
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    return i + 1
 
 
 def _write_new(path: Path, data: bytes, mode: int) -> None:

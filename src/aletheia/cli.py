@@ -14,10 +14,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from . import engine, fix
 from .checkers import CONTRADICTED, SHAPE, BadExpected, check
-from .claims import KINDS, Claim, pin
+from .claims import KINDS, Claim, pin, repin
 from .engine import shown
 from .ledger import Ledger
 from .model import ModelError, make_runner
@@ -50,7 +51,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list")
     a = sub.add_parser("apply"); a.add_argument("ids", nargs="*")
     p = sub.add_parser("pin"); p.add_argument("id")
+    u = sub.add_parser("unpin"); u.add_argument("id")
+    i = sub.add_parser("init", help="write a first aletheia.toml for this folder")
+    i.add_argument("--memory", help="the folder of .md files your agent writes (default: found)")
     args = ap.parse_args(argv)
+    if args.cmd == "init":            # before any config is loaded: it is what writes one
+        from . import init
+        return init.run(Path(args.config or "aletheia.toml").absolute(), Path.cwd(), args.memory)
     try:
         cfg = engine.load_config(args.config)
     except engine.ConfigError as e:
@@ -105,9 +112,21 @@ def main(argv: list[str] | None = None) -> int:
                 code = 1
                 continue
             try:
-                fix.apply(cfg.memory, cfg.state / "history", p)
+                written = fix.apply(cfg.memory, cfg.state / "history", p)
                 ledger.append({"event": "applied", "id": p.id})
                 print(f"applied {shown(p.id)}: {shown(p.source)}:{p.line}")
+                # Every pinned claim read from this line follows the fix, each with its own
+                # fresh verdict: the new expected value is what the API shows now.
+                for f2 in ledger.state().values():
+                    c2 = f2.get("claim") or {}
+                    if (f2.get("status") == "open" and c2.get("origin") == "pinned"
+                            and c2.get("source") == p.source and c2.get("line") == p.line):
+                        try:
+                            v2 = v if c2.get("id") == claim.id else check(_claim(c2), clients, cfg.context)
+                        except ValueError:
+                            continue
+                        if v2.status == CONTRADICTED:
+                            print(shown(engine.follow_pin(cfg, c2, v2.to_dict(), written, p.new)))
             except fix.Refused as e:
                 print(f"refused {shown(p.id)}: {shown(e)}", file=sys.stderr)
                 code = 1
@@ -130,6 +149,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cannot pin {shown(args.id)}: {shown(e)}", file=sys.stderr)
             return 1
         print(f"pinned {shown(args.id)} into {cfg.pinned.name}")
+        return 0
+
+    if args.cmd == "unpin":
+        try:
+            done = repin(cfg.pinned, args.id, None, cfg.github_owner)
+        except (ValueError, OSError) as e:
+            print(f"cannot unpin {shown(args.id)}: {shown(e)}", file=sys.stderr)
+            return 1
+        if not done:
+            print(f"no pinned claim {shown(args.id)} in {cfg.pinned.name}", file=sys.stderr)
+            return 1
+        print(f"unpinned {shown(args.id)} from {cfg.pinned.name}")
         return 0
     return 2
 

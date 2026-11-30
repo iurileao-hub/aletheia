@@ -21,10 +21,11 @@ from typing import Any, Callable
 from .memory import Snapshot, target_in
 from .safefs import append_line, read_text, write_atomic
 
-# The vocabulary. Its limits are the reader's limits: the model may only return these
-# kinds (the schema enumerates them), so a claim about anything else (another service,
-# another field) is never extracted. A pinned claim of a kind no checker knows is kept
-# and reported as unverifiable, so a typo in claims.toml shows up instead of vanishing.
+# The vocabulary. A claim the model reads must be one of these kinds (the schema
+# enumerates them). What memory says about anything else (another service, another
+# field) comes back apart, as "other": never checked, but listed in the report, so the
+# reach of the tool is visible. A pinned claim of a kind no checker knows is kept and
+# reported as unverifiable, so a typo in claims.toml shows up instead of vanishing.
 KINDS: dict[str, str] = {
     "fly.app.exists":            "target = app name; expected = true|false",
     "fly.app.machines":          'target = app name; expected = {"count": n} and/or {"started": n}',
@@ -80,8 +81,14 @@ Rules:
   use "?/name".
 - `line` is the line number shown at the start of the line; `quote` is that line's text, verbatim.
 
-Return {{"claims": [...]}}; each claim has source (file name), line, quote, kind, target, expected.
-Return an empty list when the files make no such claim.
+Separately, under "other", list each line that states the CURRENT state of an external service
+or resource the vocabulary does not cover: another service (Vercel, AWS, Cloudflare, a domain
+registrar...) or another fact about a covered one (a Fly secret, a Supabase plan). Each has
+source, line, quote (as above), service (one or two words, e.g. "Vercel") and about (a few
+words). These are not checked; they show what this tool cannot see yet. Same present-state rule.
+
+Return {{"claims": [...], "other": [...]}}; each claim has source (file name), line, quote, kind,
+target, expected. Return empty lists when the files make no such claim.
 
 FILES:
 {files}"""
@@ -114,8 +121,14 @@ CLAIMS_SCHEMA = {
             "expected": {},
         },
         "required": ["source", "line", "quote", "kind", "target", "expected"],
-    }}},
-    "required": ["claims"],
+    }},
+        "other": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"source": {"type": "string"}, "line": {"type": "integer"},
+                           "quote": {"type": "string"}, "service": {"type": "string"},
+                           "about": {"type": "string"}},
+        }}},          # no required fields here: a malformed "other" item is skipped, never fatal
+    "required": ["claims"],     # "other" is asked for, not required: a reader that skips it loses no check
 }
 
 # A runner takes (prompt, JSON schema) and returns the parsed object.
@@ -139,7 +152,7 @@ class Extractor:
     proposed by default.
     """
 
-    CACHE_FORMAT = "2"   # an entry is {"claims": [...], "dropped": [...]}
+    CACHE_FORMAT = "3"   # an entry is {"claims": [...], "dropped": [...], "other": [...]}
 
     def __init__(self, runner: "Runner", cache_path: Path, model_id: str = ""):
         self.runner = runner
@@ -150,6 +163,7 @@ class Extractor:
             loaded = {}
         self.cache: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
         self.dropped: list[dict] = []
+        self.other: list[dict] = []
         # A new prompt, vocabulary, model or cache format reads differently: the cache must not outlive them.
         self.reader = hashlib.sha256((PROMPT + json.dumps(KINDS) + model_id + self.CACHE_FORMAT)
                                      .encode()).hexdigest()[:8]
@@ -172,7 +186,8 @@ class Extractor:
 
     def _read(self, s: Snapshot) -> dict:
         prompt = PROMPT.format(kinds="\n".join(f"- {k}: {v}" for k, v in KINDS.items()), files=s.numbered())
-        got = self.runner(prompt, CLAIMS_SCHEMA).get("claims", [])
+        answer = self.runner(prompt, CLAIMS_SCHEMA)
+        got = answer.get("claims", [])
         out, dropped = [], []
         for c in got if isinstance(got, list) else []:
             if not isinstance(c, dict) or not isinstance(c.get("kind"), str) or not isinstance(c.get("target"), str):
@@ -190,12 +205,29 @@ class Extractor:
                 dropped.append(self._drop(s, c, line, "the line does not name the subject"))
                 continue
             out.append({**c, "source": s.name, "line": line, "quote": s.lines[line - 1].strip()})
-        return {"claims": out, "dropped": dropped}
+        other = []
+        for o in answer.get("other") or []:
+            if not isinstance(o, dict) or not isinstance(o.get("service"), str) or not o["service"].strip():
+                continue
+            try:
+                hint = int(o.get("line", 0))
+            except (TypeError, ValueError):
+                hint = 0
+            line = s.ground(hint, str(o.get("quote", "")))
+            if line is not None:                # informational only: an unlocated one is just left out
+                other.append(self._other(s, o, line))
+        return {"claims": out, "dropped": dropped, "other": other}
+
+    @staticmethod
+    def _other(s: Snapshot, o: dict, line: int) -> dict:
+        about = o.get("about")
+        return {"source": s.name, "line": line, "service": " ".join(str(o.get("service", "?")).split())[:40],
+                "about": " ".join(about.split())[:80] if isinstance(about, str) else ""}
 
     def extract(self, snapshots: list[Snapshot]) -> tuple[list[Claim], int]:
         """Returns (claims, files sent to the model)."""
         sent = 0
-        self.dropped = []
+        self.dropped, self.other = [], []
         for s in snapshots:
             if self._key(s) not in self.cache:
                 self.cache[self._key(s)] = self._read(s)   # a failed call raises: nothing cached
@@ -211,6 +243,9 @@ class Extractor:
                 entry = {"claims": entry}
             if not isinstance(entry, dict):
                 entry = {}
+            for o in entry.get("other") or []:
+                if isinstance(o, dict) and isinstance(o.get("line"), int) and 1 <= o["line"] <= len(s.lines):
+                    self.other.append(self._other(s, o, o["line"]))
             for d in entry.get("dropped") or []:
                 if isinstance(d, dict):
                     self.dropped.append(self._drop(s, d, d.get("line", 0), str(d.get("why", "dropped"))))
@@ -255,17 +290,86 @@ def _toml(v: Any) -> str:
     raise ValueError(f"cannot pin a value of type {type(v).__name__}")
 
 
-def pin(path: Path, claim: Claim) -> None:
-    """Append a claim to claims.toml. The block is parsed back before it is written: a pin
-    that the next scan could not read must never reach the file."""
+def _block(claim: Claim) -> str:
+    """One ``[[claim]]`` block. It is parsed back before anyone writes it: a pin that the
+    next scan could not read must never reach the file."""
     if claim.expected is None:
         raise ValueError("cannot pin a claim without an expected value")
     if claim.kind not in KINDS:
         raise ValueError(f"cannot pin unknown kind {claim.kind!r}")
     fields = {"kind": claim.kind, "target": claim.target, "expected": claim.expected,
               "source": claim.source, "line": int(claim.line), "quote": claim.quote}
-    block = "\n[[claim]]\n" + "".join(f"{k} = {_toml(v)}\n" for k, v in fields.items())
+    block = "[[claim]]\n" + "".join(f"{k} = {_toml(v)}\n" for k, v in fields.items())
     back = tomllib.loads(block)["claim"][0]
     if back != fields:
         raise ValueError("the pinned claim does not survive a TOML round trip")
-    append_line(path, block)
+    return block
+
+
+def pin(path: Path, claim: Claim) -> None:
+    """Append a claim to claims.toml."""
+    append_line(path, "\n" + _block(claim))
+
+
+def _ids(block: str, owner: str) -> set[str]:
+    """The ids a block answers to: its own, and, for a GitHub target written "?/name",
+    the id it gets once [github] owner fills the owner in (the id the report prints)."""
+    try:
+        items = tomllib.loads(block).get("claim", [])
+    except tomllib.TOMLDecodeError:
+        return set()
+    out = set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        for c in _from_json([{"source": "claims.toml", "line": 0, "quote": "", **item}], origin="pinned"):
+            out.add(c.id)
+            if owner and c.provider == "github" and c.target.startswith("?/"):
+                out.add(Claim(c.source, c.line, c.quote, c.kind, f"{owner}/{c.target[2:]}", c.expected).id)
+    return out
+
+
+def _blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """claims.toml as (head, [(block, tail)]): a block runs from its ``[[claim]]`` line to
+    its last key; the comments and blank lines after it (``tail``) usually introduce the
+    NEXT block, so they stay when a block is replaced or removed."""
+    head: list[str] = []
+    blocks: list[list[str]] = []
+    for ln in text.splitlines(keepends=True):
+        if ln.strip() == "[[claim]]":
+            blocks.append([ln])
+        elif blocks:
+            blocks[-1].append(ln)
+        else:
+            head.append(ln)
+    out = []
+    for b in blocks:
+        n = len(b)
+        while n > 1 and (not b[n - 1].strip() or b[n - 1].lstrip().startswith("#")):
+            n -= 1
+        out.append(("".join(b[:n]), "".join(b[n:])))
+    return "".join(head), out
+
+
+def repin(path: Path, id_: str, new: Claim | None, owner: str = "") -> bool:
+    """Replace the pinned claim ``id_`` with ``new`` (None: remove it). Everything else in
+    the file, comments included, is kept byte for byte. False if no block has that id."""
+    text = read_text(path)
+    if text is None:
+        return False
+    head, blocks = _blocks(text)
+    out, found = [head], False
+    for block, tail in blocks:
+        if not found and id_ in _ids(block, owner):
+            found = True
+            if new is not None:
+                out.append(_block(new))
+        else:
+            out.append(block)
+        out.append(tail)
+    if not found:
+        return False
+    data = "".join(out)
+    tomllib.loads(data)                       # the whole file must still parse
+    write_atomic(path, data.encode(), path.stat().st_mode & 0o777)
+    return True

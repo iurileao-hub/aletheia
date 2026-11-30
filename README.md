@@ -54,6 +54,9 @@ against the API before writing a saved proposal, because the world may have chan
 **From reading to declaring.** A claim that matters can be *pinned* (`aletheia pin <id>`;
 ids are printed in the report): it is then checked on every run without the model. This
 mirrors the auditor of the personal agent Aletheia grew out of (not public), where a finding confirmed by the model becomes a deterministic invariant.
+A pin follows its line: when a fix rewrites that line, the pin is updated to the value the
+API showed (never to the model's wording). If the line is edited by hand instead, the
+report says the pin and the memory have drifted apart; `aletheia unpin <id>` removes one.
 
 ## Why it runs on a Sprite
 
@@ -83,6 +86,24 @@ export ANTHROPIC_BASE_URL="$(curl -s https://api.sprites.dev/v1/gateway/list \
 export ANTHROPIC_API_KEY=placeholder-the-gateway-injects-the-real-one
 aletheia scan
 ```
+
+## Use it on your own memory
+
+```bash
+uv tool install git+https://github.com/iurileao-hub/aletheia   # or: pipx install git+...
+cd your-project
+aletheia init     # finds Claude Code's memory for this folder, writes a commented aletheia.toml
+aletheia scan
+```
+
+`init` only looks: it finds the memory (a `./memory` folder, or Claude Code's memory for this
+folder or a parent; `--memory <folder>` for anything else), reads your GitHub owner from
+the git remote, and tells you which tokens are set and what each missing one costs. It
+never prints a token, never overwrites a config, and never guesses the three settings that
+turn a 404 into "does not exist" (`[fly] org`, `[github] full_owners`, `[supabase] full`):
+those stay commented out, with what each one claims about your access. With no token at
+all, public GitHub repos are still checked; everything else comes back *unverifiable*,
+which the report says plainly.
 
 ## Try it offline
 
@@ -175,8 +196,9 @@ model receives it. Read an `aletheia.toml` you did not write before you run it.
 | GitHub | repo exists `github.repo.exists` · visibility `github.repo.visibility` · archived `github.repo.archived` · default branch `github.repo.default_branch` |
 | Supabase (Management API) | project exists `supabase.project.exists` · status (active/paused) `supabase.project.status` · region `supabase.project.region` |
 
-The model can only return these kinds, so anything else memory says (another service,
-another field) is not read at all, and not counted.
+Anything else memory says about the present state of a service (Vercel, a domain, a Fly
+secret) is read too, but not checked: the report lists it under *Outside the vocabulary*,
+so you can see what this tool does not cover yet.
 
 ## Writing memory it can read
 

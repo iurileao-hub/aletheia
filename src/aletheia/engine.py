@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import fix
 from .checkers import CONFIRMED, CONTRADICTED, UNVERIFIABLE, Context, check
-from .claims import Claim, Extractor, load_pinned
+from .claims import Claim, Extractor, load_pinned, repin
 from .ledger import Ledger
 from .memory import Snapshot, norm, read_dir
 from .safefs import ensure_dir, write_atomic
@@ -119,8 +119,9 @@ def _model_id(cfg: Config) -> str:
                                                    ("effort", cfg.effort), ("base_url", ""), ("connection", "")))
 
 
-def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int, list[dict]]:
-    """(claims, files sent to the model, readings dropped: each with where and why)."""
+def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int, list[dict], list[dict]]:
+    """(claims, files sent to the model, readings dropped (where and why), lines about
+    what the vocabulary does not cover)."""
     ex = Extractor(runner, cfg.state / "claims-cache.json", _model_id(cfg)) if runner else None
     extracted, sent = ex.extract(snaps) if ex else ([], 0)
     claims: dict[tuple[str, int], Claim] = {}
@@ -135,7 +136,7 @@ def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int
         if c.origin == "pinned":
             claims = {k: v for k, v in claims.items() if k[0] != c.id}
         claims[(c.id, c.line if c.origin == "model" else 0)] = c
-    return list(claims.values()), sent, ex.dropped if ex else []
+    return list(claims.values()), sent, ex.dropped if ex else [], ex.other if ex else []
 
 
 def _still_said(cfg: Config, claim: dict, snaps: dict[str, Snapshot]) -> bool:
@@ -149,11 +150,50 @@ def _still_said(cfg: Config, claim: dict, snaps: dict[str, Snapshot]) -> bool:
     return bool(s and quote) and quote in {norm(ln) for ln in s.lines}
 
 
+def follow_pin(cfg: Config, claim: dict, verdict: dict, line: int, new_line: str) -> str:
+    """After a fix rewrote the line a PINNED claim was read from, the pin must follow, or it
+    keeps expecting the old value and contradicts the corrected memory on every run. The
+    new expected value is the API's (``verdict.actual``), never the model's wording.
+    Returns what happened, for the report; "" for a claim that is not pinned."""
+    if claim.get("origin") != "pinned":
+        return ""
+    cid = claim.get("id", "?")
+    actual = verdict.get("actual")
+    if actual is None:
+        return (f"pinned claim {cid} not updated: the API showed no single value to expect "
+                f"({verdict.get('observed', '')}); edit claims.toml or run `aletheia unpin {cid}`")
+    new = Claim(source=claim["source"], line=line, quote=new_line.strip(), kind=claim["kind"],
+                target=claim["target"], expected=actual, origin="pinned")
+    try:
+        done = repin(cfg.pinned, cid, new, cfg.github_owner)
+    except (ValueError, OSError) as e:
+        return f"pinned claim {cid} not updated: {e}"
+    if not done:
+        return f"pinned claim {cid} is no longer in {cfg.pinned.name}; nothing to update"
+    return (f"pinned claim {cid} follows the fix: now expects {json.dumps(actual, ensure_ascii=False)} "
+            f"(was {json.dumps(claim.get('expected'), ensure_ascii=False)}), id {new.id}")
+
+
+def stale_pins(cfg: Config, snaps: dict[str, Snapshot]) -> list[str]:
+    """Pinned claims whose memory line no longer says what they were pinned from (edited by
+    hand, or a fix the pin could not follow). They are still checked: a pin is a
+    declaration. But the person should know the two have drifted apart."""
+    out = []
+    for c in load_pinned(cfg.pinned):
+        if not c.quote or c.source == "claims.toml":
+            continue                            # declared by hand, with no memory line behind it
+        s = snaps.get(c.source)
+        if s is None or norm(c.quote) not in {norm(ln) for ln in s.lines}:
+            out.append(f"pinned claim {c.id} ({c.source}:{c.line}): memory no longer has the line it was "
+                       f"pinned from; it is still checked as pinned. Pin the new line or `aletheia unpin {c.id}`")
+    return out
+
+
 def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: bool = True) -> dict:
     ensure_dir(cfg.state)
     reading = read_dir(cfg.memory)
     snaps = {s.name: s for s in reading.snapshots}
-    claims, sent, dropped_readings = gather(cfg, runner, reading.snapshots)
+    claims, sent, dropped_readings, outside = gather(cfg, runner, reading.snapshots)
     clients = _clients(cfg)
     results = [(c, check(c, clients, cfg.context)) for c in claims]
 
@@ -189,14 +229,18 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
         proposals, dropped, rewrite_error = [], [], f"{type(e).__name__}: {e}"
     fix.save(cfg.state / "proposals.json", proposals)
 
-    applied, refused = [], []
+    stale = stale_pins(cfg, snaps)
+    applied, refused, pins = [], [], []
     if apply_fixes if apply_fixes is not None else cfg.auto_fix:
         for p in proposals:
             try:
-                fix.apply(cfg.memory, cfg.state / "history", p)
+                written = fix.apply(cfg.memory, cfg.state / "history", p)
                 for c, v in contradicted:
                     if c["source"] == p.source and c["line"] == p.line:
                         ledger.append({"event": "applied", "id": c["id"]})
+                        note = follow_pin(cfg, c, v, written, p.new)
+                        if note:
+                            pins.append(note)
                 applied.append(p.id)
             except fix.Refused as e:
                 refused.append(str(e))
@@ -209,11 +253,13 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
         "sent_to_model": sent,
         "ungrounded": len(dropped_readings),
         "dropped_readings": dropped_readings,
+        "outside_vocabulary": outside,
         "results": [{"claim": c.to_dict(), "verdict": v.to_dict()} for c, v in results],
         "opened": opened, "closed": closed,
         "proposals": [p.__dict__ for p in proposals],
         "dropped_rewrites": dropped, "rewrite_error": rewrite_error,
         "applied": applied, "refused": refused,
+        "pins": pins, "stale_pins": stale,
     }
     write_atomic(cfg.state / "last-run.json", json.dumps(run, indent=1, ensure_ascii=False).encode())
     return run
@@ -298,12 +344,29 @@ def report(run: dict) -> str:
             out.append(f"- **{shown(d.get('kind', '?'))}** {code(d.get('target', '?'))} ({shown(where)}) "
                        f"— {shown(d.get('why', ''))}")
         out.append("")
+    outside = run.get("outside_vocabulary", [])
+    if outside:
+        by_service: dict[str, list[dict]] = {}
+        for o in outside:
+            by_service.setdefault(str(o.get("service", "?")).strip().lower(), []).append(o)
+        out += [f"## Outside the vocabulary ({len(outside)} line(s) read, not checked: no checker for these yet)"]
+        for _, items in sorted(by_service.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            where = ", ".join(f"{o['source']}:{o['line']}" for o in items[:6]) + (" …" if len(items) > 6 else "")
+            about = "; ".join(dict.fromkeys(o.get("about", "") for o in items if o.get("about")))
+            if len(about) > 160:
+                about = about[:159].rsplit(" ", 1)[0].rstrip(";,") + " …"
+            out.append(f"- **{shown(items[0].get('service', '?'))}** ×{len(items)} ({shown(where)})"
+                       + (f" — {shown(about)}" if about else ""))
+        out.append("")
     notes = ([f"- skipped {shown(x)}" for x in run.get("skipped", [])]
              + [f"- rewrite dropped: {shown(x)}" for x in run.get("dropped_rewrites", [])]
              + ([f"- the rewrite step failed, no fixes proposed: {shown(run['rewrite_error'])}"]
                 if run.get("rewrite_error") else []))
     if notes:
         out += ["## Coverage notes"] + notes + [""]
+    pin_notes = run.get("pins", []) + run.get("stale_pins", [])
+    if pin_notes:
+        out += ["## Pinned claims"] + [f"- {shown(x)}" for x in pin_notes] + [""]
     if run["refused"]:
         out += ["## Fixes refused"] + [f"- {shown(x)}" for x in run["refused"]] + [""]
     out.append(f"ledger: {run['opened']} opened · {run['closed']} closed this run")

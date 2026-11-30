@@ -101,6 +101,30 @@ def conforms(value, schema: dict, where: str = "$") -> None:
             conforms(item, schema["items"], f"{where}[{i}]")
 
 
+# Parts of an answer that are informational: when only they break the schema, they are
+# dropped and the rest is kept (a malformed "other" list must not cost the claims).
+BEST_EFFORT = ("other",)
+
+
+def fit(out, schema: dict):
+    """``out`` if it conforms; else ``out`` without its best-effort parts, if THAT conforms;
+    else the original error."""
+    try:
+        conforms(out, schema)
+        return out
+    except (TypeError, ValueError):
+        if not isinstance(out, dict) or not any(k in out for k in BEST_EFFORT):
+            raise
+        rest = {k: v for k, v in out.items() if k not in BEST_EFFORT}
+        try:
+            conforms(rest, schema)
+        except (TypeError, ValueError):
+            pass
+        else:
+            return rest
+        raise
+
+
 def unfence(text: str) -> str:
     """Strip one Markdown code fence around a JSON answer, by lines, without a regex."""
     s = text.strip()
@@ -144,8 +168,7 @@ class OpenAIRunner:
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
             raise ModelError(f"model endpoint unreachable ({type(e).__name__})") from None
         try:
-            out = json.loads(unfence(json.loads(raw)["choices"][0]["message"]["content"]))
-            conforms(out, schema)
+            out = fit(json.loads(unfence(json.loads(raw)["choices"][0]["message"]["content"])), schema)
         except (KeyError, IndexError, TypeError, ValueError) as e:   # JSONDecodeError is a ValueError
             raise ModelError(f"model answer does not fit the schema: {_clean(e, 200)}") from None
         return out

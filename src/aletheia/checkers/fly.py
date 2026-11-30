@@ -66,7 +66,7 @@ def app_exists(claim: Claim, client: Client, ctx: Context, expected: bool):
     if exists is None:
         return unverifiable(claim, why, ev)
     observed = f'Fly app "{claim.target}" exists' if exists else _gone(claim, ctx)
-    return verdict(claim, exists == expected, observed, ev)
+    return verdict(claim, exists == expected, observed, ev, actual=exists)
 
 
 def _machines(claim: Claim, client: Client, ctx: Context):
@@ -92,7 +92,7 @@ def app_machines(claim: Claim, client: Client, ctx: Context, expected: dict):
     seen = {"count": len(machines), "started": sum(1 for x in machines if x.get("state") == "started")}
     ok = all(seen[k] == v for k, v in expected.items())
     return verdict(claim, ok, f'Fly app "{claim.target}" has {_plural(seen["count"], "machine")}, '
-                              f'{seen["started"]} started', ev)
+                              f'{seen["started"]} started', ev, actual={k: seen[k] for k in expected})
 
 
 @checker("fly.app.region")
@@ -103,4 +103,5 @@ def app_region(claim: Claim, client: Client, ctx: Context, expected: str):
     regions = sorted({str(x.get("region")).lower() for x in machines if x.get("region")})
     if not regions:
         return unverifiable(claim, f'Fly app "{claim.target}" has no machines to read a region from', ev)
-    return verdict(claim, expected in regions, f'Fly app "{claim.target}" machines run in {", ".join(regions)}', ev)
+    return verdict(claim, expected in regions, f'Fly app "{claim.target}" machines run in {", ".join(regions)}', ev,
+                   actual=regions[0] if len(regions) == 1 else None)

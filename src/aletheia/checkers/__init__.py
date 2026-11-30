@@ -35,6 +35,10 @@ class Verdict:
     status: str
     observed: str
     evidence: list[str] = field(default_factory=list)
+    # What the API showed, in the claim's own shape (the value a corrected pin would
+    # expect), or None when there is no single such value (the subject is gone, several
+    # regions). It comes from the API answer, never from the model.
+    actual: Any = None
     checked_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
     def to_dict(self) -> dict:
@@ -69,8 +73,8 @@ def checker(kind: str):
     return deco
 
 
-def verdict(claim: Claim, ok: bool, observed: str, evidence: list[str]) -> Verdict:
-    return Verdict(claim.id, CONFIRMED if ok else CONTRADICTED, observed, evidence)
+def verdict(claim: Claim, ok: bool, observed: str, evidence: list[str], actual: Any = None) -> Verdict:
+    return Verdict(claim.id, CONFIRMED if ok else CONTRADICTED, observed, evidence, actual=actual)
 
 
 def unverifiable(claim: Claim, why: str, evidence: list[str] | None = None) -> Verdict:

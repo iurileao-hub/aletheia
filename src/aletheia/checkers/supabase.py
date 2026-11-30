@@ -52,7 +52,7 @@ def project_exists(claim: Claim, client: Client, ctx: Context, expected: bool):
     if early:
         return early
     observed = f'Supabase project "{claim.target}" exists ({p.get("id")})' if p else _absent(claim)
-    return verdict(claim, (p is not None) == expected, observed, [r.evidence])
+    return verdict(claim, (p is not None) == expected, observed, [r.evidence], actual=p is not None)
 
 
 @checker("supabase.project.status")
@@ -67,7 +67,8 @@ def project_status(claim: Claim, client: Client, ctx: Context, expected: str):
         raise BadEvidence(f'Supabase project "{claim.target}" reports status {raw!r}, which has no '
                           "agreed meaning here")
     word = STATUS[raw]
-    return verdict(claim, word == expected, f'Supabase project "{claim.target}" is {word} ({raw})', [r.evidence])
+    return verdict(claim, word == expected, f'Supabase project "{claim.target}" is {word} ({raw})', [r.evidence],
+                   actual=word)
 
 
 @checker("supabase.project.region")
@@ -80,4 +81,5 @@ def project_region(claim: Claim, client: Client, ctx: Context, expected: str):
     region = p.get("region")
     if not isinstance(region, str) or not region:
         raise BadEvidence(f'Supabase did not report a region for "{claim.target}"')
-    return verdict(claim, region.lower() == expected, f'Supabase project "{claim.target}" is in {region.lower()}', [r.evidence])
+    return verdict(claim, region.lower() == expected, f'Supabase project "{claim.target}" is in {region.lower()}',
+                   [r.evidence], actual=region.lower())

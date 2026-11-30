@@ -14,7 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from aletheia import engine, fix, memory, model, transport
+from aletheia import claims, engine, fix, memory, model, transport
 from aletheia.checkers import CONFIRMED, CONTRADICTED, UNVERIFIABLE, Context, check
 from aletheia.claims import CLAIMS_SCHEMA, Claim, load_pinned, pin
 from aletheia.cli import main
@@ -173,6 +173,36 @@ class GroundingTest(Base):
         rep = engine.report(engine.scan(self.cfg, m))
         self.assertFalse(any(ln.startswith("## Confirmed") for ln in rep.splitlines()))   # spelled out, inline
         self.assertNotIn("\x1b", rep)
+
+    def test_lines_outside_the_vocabulary_are_listed_not_checked(self):
+        l13 = self.lines(self.shop)[12]
+
+        def reader(prompt, schema):
+            if "===== project_bakery_shop.md" not in prompt:
+                return {"claims": []}
+            return {"claims": [], "other": [
+                {"line": 13, "quote": l13, "service": "Vercel", "about": "frontend host"},
+                {"line": 2, "quote": "- Hosted on Netlify.", "service": "Netlify"},      # not in the file
+                {"line": 13, "quote": l13, "service": 7},                                 # malformed
+                {"line": 13, "quote": l13, "service": "Evil`\n## Confirmed"}]}
+        run = engine.scan(self.cfg, reader)
+        self.assertEqual(run["results"], [])
+        self.assertEqual([(o["service"], o["line"]) for o in run["outside_vocabulary"]],
+                         [("Vercel", 13), ("Evil` ## Confirmed", 13)])
+        rep = engine.report(run)
+        self.assertIn("## Outside the vocabulary (2 line(s)", rep)
+        self.assertFalse(any(ln.startswith("## Confirmed") for ln in rep.splitlines()))
+        again = engine.scan(self.cfg, Scripted())                       # from the cache
+        self.assertEqual(again["outside_vocabulary"], run["outside_vocabulary"])
+
+    def test_a_reader_that_skips_other_still_works(self):
+        self.assertNotIn("other", CLAIMS_SCHEMA["required"])
+        bad_other = {"claims": [], "other": [{"quote": 3, "service": 7}]}
+        self.assertEqual(model.fit(bad_other, CLAIMS_SCHEMA), {"claims": []})      # the claims survive
+        with self.assertRaises(ValueError):
+            model.fit({"claims": [{"kind": 1}], "other": []}, CLAIMS_SCHEMA)       # a bad claim still fails
+        run = engine.scan(self.cfg, Scripted())
+        self.assertEqual(run["outside_vocabulary"], [])
 
     def test_one_model_call_per_file(self):
         m = Scripted()
@@ -619,6 +649,165 @@ class StateTest(Base):
             {}, {"effort": "low"}, {"backend": "openai-compatible", "base_url": "https://a/v1", "name": "x"},
             {"backend": "openai-compatible", "base_url": "https://b/v1", "name": "x"})}
         self.assertEqual(len(ids), 4)
+
+
+
+class PinFollowTest(Base):
+    """A pin is a declaration; a fix to its line must carry it along, with the API's value."""
+
+    L13_NEW = "- The shop API `crumb-api` is no longer on Fly."
+    L16_NEW = "- Code lives in `mara-bakes/crumb` (public, though it has the supplier price list)."
+
+    def setUp(self):
+        super().setUp()
+        self.toml = self.cfg.pinned
+        shutil.copy(DEMO / "claims.toml", self.toml)
+        self.toml.chmod(0o644)
+        self.head = self.toml.read_text().split("[[claim]]")[0]
+
+    def rewrite(self, item):
+        return self.L13_NEW if "crumb-api" in item["line"] else self.L16_NEW
+
+    def pinned(self):
+        return {c.kind: c for c in load_pinned(self.toml)}
+
+    def test_the_pin_follows_the_fix_with_the_apis_value(self):
+        run = engine.scan(self.cfg, Scripted(rewrite=self.rewrite), apply_fixes=True)
+        self.assertEqual(len(run["applied"]), 2)
+        self.assertEqual(len(run["pins"]), 2, run["pins"])
+        vis, ex = self.pinned()["github.repo.visibility"], self.pinned()["fly.app.exists"]
+        self.assertEqual((vis.expected, vis.line, vis.quote), ("public", 16, self.L16_NEW))
+        self.assertEqual((ex.expected, ex.line, ex.quote), (False, 13, self.L13_NEW))
+        self.assertTrue(self.toml.read_text().startswith(self.head))         # the comments stay
+        self.assertEqual(self.toml.stat().st_mode & 0o777, 0o644)            # and so does the mode
+        again = engine.scan(self.cfg, None)                                  # pinned only, no model
+        self.assertEqual({r["verdict"]["status"] for r in again["results"]}, {CONFIRMED})
+        self.assertEqual(again["stale_pins"], [])
+        self.assertEqual(again["closed"], 2)                                 # the old findings close
+        self.assertEqual(engine.outcome(again), 0)
+
+    def test_no_single_value_leaves_the_pin_and_says_so(self):
+        claims.pin(self.toml, Claim("project_bakery_shop.md", 13, self.lines(self.shop)[12].strip(),
+                                    "fly.app.machines", "crumb-api", {"started": 0}, origin="pinned"))
+        run = engine.scan(self.cfg, Scripted(rewrite=self.rewrite), apply_fixes=True)
+        self.assertTrue(any("not updated" in n and "unpin" in n for n in run["pins"]), run["pins"])
+        self.assertEqual(self.pinned()["fly.app.machines"].expected, {"started": 0})
+        later = engine.scan(self.cfg, None)
+        self.assertEqual(len(later["stale_pins"]), 1)
+        self.assertIn("## Pinned claims", engine.report(later))
+
+    def test_a_hand_edit_makes_the_pin_stale_not_gone(self):
+        self.shop.write_text(self.shop.read_text().replace("(private: it has", "(private, it has"))
+        run = engine.scan(self.cfg, None)
+        self.assertEqual(len(run["stale_pins"]), 1)
+        self.assertIn("github.repo.visibility", [r["claim"]["kind"] for r in run["results"]])
+
+    def test_unpin_removes_one_block_and_keeps_the_rest(self):
+        vis = self.pinned()["github.repo.visibility"]
+        before = self.toml.read_text()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--config", str(self.tmp / "demo" / "aletheia.toml"), "unpin", vis.id]), 0)
+        self.assertEqual(set(self.pinned()), {"fly.app.exists"})
+        self.assertTrue(self.toml.read_text().startswith(self.head))
+        self.assertLess(len(self.toml.read_text()), len(before))
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--config", str(self.tmp / "demo" / "aletheia.toml"), "unpin", "c-0000000000"]), 1)
+
+    def test_unpin_finds_an_owner_filled_target_by_its_printed_id(self):
+        claims.pin(self.toml, Claim("claims.toml", 0, "", "github.repo.archived", "?/crumb", False, origin="pinned"))
+        shown_id = next(r["claim"]["id"] for r in engine.scan(self.cfg, None)["results"]
+                        if r["claim"]["kind"] == "github.repo.archived")
+        self.assertTrue(claims.repin(self.toml, shown_id, None, "mara-bakes"))
+        self.assertNotIn("github.repo.archived", self.pinned())
+
+    def test_cli_apply_carries_the_pin_too(self):
+        cfgp = str(self.tmp / "demo" / "aletheia.toml")
+        engine.scan(self.cfg, Scripted(rewrite=self.rewrite))                # propose only
+        out = io.StringIO()
+        with redirect_stdout(out):
+            main(["--config", cfgp, "apply"])
+        self.assertIn("follows the fix", out.getvalue())
+        self.assertEqual(self.pinned()["github.repo.visibility"].expected, "public")
+
+
+
+class InitTest(unittest.TestCase):
+    """A first config for a new user: found, valid, honest about what is missing."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.home = self.tmp / "home"
+        self.proj = self.home / "code" / "shop"
+        self.proj.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.proj)], check=True)
+        subprocess.run(["git", "-C", str(self.proj), "remote", "add", "origin",
+                        "git@github.com:mara-bakes/crumb.git"], check=True)
+        from aletheia import init
+        self.init = init
+        self.mem = init.claude_code_memory(self.proj, self.home, {})
+        self.mem.mkdir(parents=True)
+        (self.mem / "project_shop.md").write_text("- Code lives in `mara-bakes/crumb` (private).\n")
+        self.env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "GITHUB_TOKEN": "ghp_NOTSHOWN123"}
+        self.cfg = self.proj / "aletheia.toml"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def go(self, cwd=None, given=None):
+        out = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            code = self.init.run(self.cfg, cwd or self.proj, given, self.home, self.env, out.append)
+        return code, "\n".join(out)
+
+    def test_finds_claude_codes_memory_and_writes_a_config_that_loads(self):
+        code, out = self.go()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Claude Code's memory for this folder", out)
+        self.assertIn("owner mara-bakes", out)
+        self.assertIn("FLY_API_TOKEN not set", out)
+        self.assertIn(".aletheia/", out)                               # the git warning
+        for text in (out, self.cfg.read_text()):
+            self.assertNotIn("ghp_NOTSHOWN123", text)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            cfg = engine.load_config(self.cfg)
+        self.assertEqual(cfg.memory, self.mem)
+        self.assertEqual(cfg.github_owner, "mara-bakes")
+        self.assertEqual((cfg.context.fly_org, cfg.context.github_full_owners, cfg.context.supabase_full),
+                         ("", [], False))                              # never guessed
+        self.assertIn("claude CLI NOT found", out)                     # PATH has no claude here
+        self.assertIn('backend = "openai-compatible"', self.cfg.read_text())
+
+    def test_never_overwrites(self):
+        self.cfg.write_text("# mine\n")
+        code, out = self.go()
+        self.assertEqual((code, self.cfg.read_text()), (1, "# mine\n"))
+        self.assertIn("never overwritten", out)
+
+    def test_from_a_subfolder_it_finds_the_project_memory(self):
+        sub = self.proj / "src"
+        sub.mkdir()
+        code, out = self.go(cwd=sub)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Claude Code's memory for {self.proj}", out)
+
+    def test_no_memory_lists_what_it_can_see_and_writes_nothing(self):
+        other = self.tmp / "elsewhere"
+        other.mkdir()
+        code, out = self.go(cwd=other)
+        self.assertEqual(code, 1)
+        self.assertFalse(self.cfg.exists())
+        self.assertIn("aletheia init --memory ~/.claude/projects/", out)
+
+    def test_given_memory_and_a_scan_right_after(self):
+        own = self.proj / "notes"
+        own.mkdir()
+        (own / "a.md").write_text("- The API runs on Fly as `crumb-api`.\n")
+        code, out = self.go(given="notes")
+        self.assertEqual(code, 0, out)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), redirect_stdout(io.StringIO()) as o:
+            rc = main(["--config", str(self.cfg), "scan", "--no-model"])
+        self.assertEqual(rc, 3)                                        # nothing verified, said so
+        self.assertIn("0 claim(s)", o.getvalue())
 
 
 if __name__ == "__main__":
