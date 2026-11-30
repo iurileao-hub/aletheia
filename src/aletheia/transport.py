@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import __version__
+
 API_BASE = {
     "fly": "https://api.machines.dev",
     "github": "https://api.github.com",
@@ -44,6 +46,7 @@ API_BASE = {
 }
 TOKEN_ENV = {"fly": "FLY_API_TOKEN", "github": "GITHUB_TOKEN", "supabase": "SUPABASE_ACCESS_TOKEN"}
 SPRITE_GATEWAY = "https://api.sprites.dev/v1/gateway"
+USER_AGENT = f"aletheia/{__version__}"
 GATEWAY_HOST = "api.sprites.dev"
 ALLOW_ENV = "ALETHEIA_ALLOW_CUSTOM_BASE"
 CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -126,7 +129,7 @@ class HttpClient(Client):
 
     def get(self, path: str) -> Response:
         req = urllib.request.Request(self.base + path, headers={
-            "Accept": "application/json", "User-Agent": "aletheia/0.1", **self.headers})
+            "Accept": "application/json", "User-Agent": USER_AGENT, **self.headers})
         try:
             with OPENER.open(req, timeout=20) as r:
                 status, hdrs, raw = r.status, dict(r.headers.items()), read_bounded(r)

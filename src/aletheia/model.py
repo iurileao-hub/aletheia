@@ -157,7 +157,7 @@ class OpenAIRunner:
                                     "json_schema": {"name": "aletheia", "schema": schema}}}
         req = urllib.request.Request(self.endpoint, data=json.dumps(body).encode(), method="POST", headers={
             "Content-Type": "application/json", "Accept": "application/json",
-            "User-Agent": "aletheia/0.1", **self.headers})
+            "User-Agent": transport.USER_AGENT, **self.headers})
         try:
             with transport.OPENER.open(req, timeout=self.timeout) as r:
                 raw = transport.read_bounded(r)

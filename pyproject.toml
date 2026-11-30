@@ -1,6 +1,6 @@
 [project]
 name = "aletheia"
-version = "0.1.0"
+version = "0.2.0"
 description = "Your agent's memory, held against the world: checks what a coding agent remembers about cloud services (Fly.io, GitHub, Supabase) against their APIs."
 readme = "README.md"
 requires-python = ">=3.11"
