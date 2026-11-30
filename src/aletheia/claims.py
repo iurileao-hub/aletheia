@@ -276,17 +276,33 @@ def load_pinned(path: Path) -> list[Claim]:
     return _from_json(items, origin="pinned")
 
 
+def _tstr(s: str) -> str:
+    """A TOML basic string that stays readable in any language ("público", not
+    "p\\u00fablico"): only quote, backslash and characters that are not printable (control
+    characters, DEL, bidi overrides and other format characters) are escaped."""
+    out = []
+    for ch in s:
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ch.isprintable():
+            out.append(ch)
+        elif ord(ch) <= 0xFFFF:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(f"\\U{ord(ch):08X}")
+    return '"' + "".join(out) + '"'
+
+
 def _toml(v: Any) -> str:
-    """TOML for the values a claim can hold. JSON string escaping with ensure_ascii is valid
-    TOML (control characters and DEL come out as \\uXXXX); keys are always quoted."""
+    """TOML for the values a claim can hold; keys are always quoted."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
         return str(v)
     if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=True)
+        return _tstr(v)
     if isinstance(v, dict) and all(isinstance(k, str) for k in v):
-        return "{ " + ", ".join(f"{json.dumps(k, ensure_ascii=True)} = {_toml(x)}" for k, x in v.items()) + " }"
+        return "{ " + ", ".join(f"{_tstr(k)} = {_toml(x)}" for k, x in v.items()) + " }"
     raise ValueError(f"cannot pin a value of type {type(v).__name__}")
 
 

@@ -96,14 +96,28 @@ aletheia init     # finds Claude Code's memory for this folder, writes a comment
 aletheia scan
 ```
 
-`init` only looks: it finds the memory (a `./memory` folder, or Claude Code's memory for this
-folder or a parent; `--memory <folder>` for anything else), reads your GitHub owner from
+`init` only looks: it finds the memory (a `./memory` folder, Claude Code's memory for this
+folder or a parent, or, in a project that only has a `CLAUDE.md`, the top-level `.md` files of
+the folder; `--memory <folder>` for anything else), reads your GitHub owner from
 the git remote, and tells you which tokens are set and what each missing one costs. It
 never prints a token, never overwrites a config, and never guesses the three settings that
 turn a 404 into "does not exist" (`[fly] org`, `[github] full_owners`, `[supabase] full`):
 those stay commented out, with what each one claims about your access. With no token at
 all, public GitHub repos are still checked; everything else comes back *unverifiable*,
 which the report says plainly.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `aletheia init [--memory <folder>]` | write a first, commented `aletheia.toml` for this folder |
+| `aletheia scan` | read memory, check every claim, print the report; `--apply` writes the proposed fixes, `--no-model` checks pinned claims only, `--json` for machines |
+| `aletheia list` | open contradictions from earlier scans |
+| `aletheia apply [<id>...]` | write saved fixes, each re-checked against the API first |
+| `aletheia pin <id>` / `unpin <id>` | check a claim on every run without the model / stop |
+
+Exit status: `0` every verifiable claim held, `1` memory contradicts the world, `3` nothing
+was verified (so silence is never a pass).
 
 ## Try it offline
 
@@ -139,6 +153,8 @@ recorded in `demo/fixtures/world.json`; a request with no recorded answer is rep
 ```
 
 ## Configuration
+
+`aletheia init` writes this for you. Every key has a default; the ones below are the defaults or examples.
 
 ```toml
 memory = "memory"            # the agent's memory files (*.md)

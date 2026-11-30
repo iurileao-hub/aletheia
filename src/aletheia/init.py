@@ -6,7 +6,8 @@ Makefile, and replacing it quietly would be the worst kind of help.
 
 What it looks for, in order:
   memory   --memory if given; else a ./memory folder with .md files; else Claude Code's
-           memory for this folder (or the nearest parent that has one); else it lists the
+           memory for this folder (or the nearest parent that has one); else, if this
+           folder has a CLAUDE.md, this folder (its top-level .md files); else it lists the
            Claude Code memories it can see and asks for --memory.
   github   the owner of this folder's `origin` remote, to fill in "?/repo".
   reader   the `claude` CLI.
@@ -66,6 +67,8 @@ def find_memory(cwd: Path, home: Path, env: dict, given: str | None = None) -> F
                          else f"Claude Code's memory for {d}")
         if d == home:
             break
+    if (cwd / "CLAUDE.md").is_file():
+        return Found(cwd.resolve(), "CLAUDE.md and the other top-level .md files of this folder")
     base = claude_code_memory(cwd, home, env).parent.parent
     try:
         cands = [p for p in base.glob("*/memory") if p.is_dir() and _md_count(p)]
@@ -174,7 +177,10 @@ def run(config: Path, cwd: Path, given: str | None, home: Path | None = None, en
     n = _md_count(found.memory)
     token = {p: bool(env.get(v, "").strip()) for p, v in TOKEN_ENV.items()}
     lines = [f"wrote {config.name}", "",
-             f"  memory    {_tilde(found.memory, home)} · {n} file(s) · {found.why}",
+             f"  memory    {_tilde(found.memory, home)} · {n} file(s) · {found.why}"]
+    if found.memory != cwd.resolve() and (cwd / "CLAUDE.md").is_file():
+        lines.append("            this folder also has a CLAUDE.md; to read it instead: aletheia init --memory .")
+    lines += [
              "  reader    " + ("claude CLI found · backend claude-code (opus, high)" if claude else
                               "claude CLI NOT found · install Claude Code, or set an openai-compatible "
                               "[model] (see the comments in the file); `scan --no-model` works meanwhile"),

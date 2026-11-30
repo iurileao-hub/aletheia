@@ -810,5 +810,47 @@ class InitTest(unittest.TestCase):
         self.assertIn("0 claim(s)", o.getvalue())
 
 
+    def test_a_project_with_only_claude_md_reads_this_folder(self):
+        other = self.home / "code" / "blog"
+        other.mkdir(parents=True)
+        (other / "CLAUDE.md").write_text("- Deploys to the Fly app `blog-web`.\n")
+        self.cfg = other / "aletheia.toml"
+        code, out = self.go(cwd=other)
+        self.assertEqual(code, 0, out)
+        self.assertIn("CLAUDE.md and the other top-level .md files", out)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertEqual(engine.load_config(self.cfg).memory, other.resolve())
+
+    def test_claude_md_next_to_auto_memory_is_mentioned(self):
+        (self.proj / "CLAUDE.md").write_text("# notes\n")
+        code, out = self.go()
+        self.assertEqual(code, 0, out)
+        self.assertIn("aletheia init --memory .", out)
+
+
+class CliSurfaceTest(unittest.TestCase):
+    def test_version_and_help(self):
+        from aletheia import __version__
+        with redirect_stdout(io.StringIO()) as o, self.assertRaises(SystemExit):
+            main(["--version"])
+        self.assertIn(__version__, o.getvalue())
+        with redirect_stdout(io.StringIO()) as o, self.assertRaises(SystemExit):
+            main(["--help"])
+        for cmd in ("init", "scan", "list", "apply", "pin", "unpin"):
+            self.assertIn(cmd, o.getvalue())
+
+    def test_pins_stay_readable_and_safe(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            f = tmp / "claims.toml"
+            pin(f, Claim("m.md", 3, "- `a/b` é público\u202e", "github.repo.visibility", "a/b", "public"))
+            text = f.read_text()
+            self.assertIn("é público", text)
+            self.assertNotIn("\u202e", text)                  # the bidi override is escaped, not written
+            self.assertEqual(load_pinned(f)[0].quote, "- `a/b` é público\u202e")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

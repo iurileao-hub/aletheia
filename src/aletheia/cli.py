@@ -16,7 +16,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import engine, fix
+from . import __version__, engine, fix
 from .checkers import CONTRADICTED, SHAPE, BadExpected, check
 from .claims import KINDS, Claim, pin, repin
 from .engine import shown
@@ -42,16 +42,20 @@ def _claim(d: object) -> Claim:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="aletheia", description="Your agent's memory, held against the world.")
+    ap.add_argument("--version", action="version", version=f"aletheia {__version__}")
     ap.add_argument("--config", help="aletheia.toml (default: ./aletheia.toml or $ALETHEIA_CONFIG)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("scan")
+    s = sub.add_parser("scan", help="read memory, check every claim, report (exit 1: contradicted, 3: nothing verified)")
     s.add_argument("--apply", action="store_true", help="rewrite contradicted lines, with a marker")
     s.add_argument("--no-model", action="store_true", help="check pinned claims only")
     s.add_argument("--json", action="store_true")
-    sub.add_parser("list")
-    a = sub.add_parser("apply"); a.add_argument("ids", nargs="*")
-    p = sub.add_parser("pin"); p.add_argument("id")
-    u = sub.add_parser("unpin"); u.add_argument("id")
+    sub.add_parser("list", help="open contradictions from earlier scans")
+    a = sub.add_parser("apply", help="write saved fixes (all, or the ids given), re-checking each claim first")
+    a.add_argument("ids", nargs="*")
+    p = sub.add_parser("pin", help="check this claim (id from the report) on every run, without the model")
+    p.add_argument("id")
+    u = sub.add_parser("unpin", help="remove a pinned claim from claims.toml")
+    u.add_argument("id")
     i = sub.add_parser("init", help="write a first aletheia.toml for this folder")
     i.add_argument("--memory", help="the folder of .md files your agent writes (default: found)")
     args = ap.parse_args(argv)
