@@ -125,7 +125,13 @@ def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int
     ex = Extractor(runner, cfg.state / "claims-cache.json", _model_id(cfg)) if runner else None
     extracted, sent = ex.extract(snaps) if ex else ([], 0)
     claims: dict[tuple[str, int], Claim] = {}
+    by_name = {s.name: s for s in snaps}
     for c in extracted + load_pinned(cfg.pinned):   # pinned last: wins over the same extracted claim
+        if c.origin == "pinned" and c.quote and c.source in by_name:
+            # A pin stores the line it was read from, but memory moves: re-anchor it on its
+            # quote. A pin whose quote is no longer in the file has no line to fix (line 0:
+            # no proposal; the report calls it stale) and never borrows another claim's line.
+            c = replace(c, line=by_name[c.source].ground(c.line, c.quote) or 0)
         if c.provider == "github" and c.target.startswith("?/") and cfg.github_owner:
             # rebuild so the id is computed on the resolved target: the extracted claim and
             # a pinned copy of it must be the same claim
@@ -236,7 +242,8 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
             try:
                 written = fix.apply(cfg.memory, cfg.state / "history", p)
                 for c, v in contradicted:
-                    if c["source"] == p.source and c["line"] == p.line:
+                    # the fix rewrote THIS claim's line: same place and the same text
+                    if c["source"] == p.source and c["line"] == p.line and norm(c["quote"]) == norm(p.old):
                         ledger.append({"event": "applied", "id": c["id"]})
                         note = follow_pin(cfg, c, v, written, p.new)
                         if note:

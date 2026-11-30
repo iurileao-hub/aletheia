@@ -24,11 +24,14 @@ import os
 import re
 import shutil
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
 from .transport import TOKEN_ENV
+
+TABLES = ("github", "fly", "supabase", "model", "fix")
 
 
 def claude_code_memory(folder: Path, home: Path, env: dict) -> Path:
@@ -111,8 +114,15 @@ def _tilde(p: Path, home: Path) -> str:
         return str(p)
 
 
+def _comment(text: str) -> str:
+    """Text that stays inside one TOML comment: no line break or other control character
+    (a folder named "x\\nstate = ..." must not add a key to the config)."""
+    return "".join(ch if ch.isprintable() else "?" for ch in text)
+
+
 def render(memory: str, why: str, owner: str, claude: bool, today: str) -> str:
     q = json.dumps                                  # a JSON string is a valid TOML basic string
+    why = _comment(why)
     owner_line = (f'owner = {q(owner)}             # from this folder\'s git remote; fills in "?/repo"'
                   if owner else 'owner = ""                    # your GitHub user or org: fills in "?/repo" '
                                 "when memory names a repo without its owner")
@@ -167,9 +177,23 @@ def run(config: Path, cwd: Path, given: str | None, home: Path | None = None, en
         else:
             out("Point it at the folder of .md files your agent writes: aletheia init --memory <folder>")
         return 1
+    try:
+        str(found.memory).encode("utf-8")
+    except UnicodeEncodeError:
+        out(f"aletheia init: the memory folder's path is not valid UTF-8; rename it or pass --memory")
+        return 1
     owner = github_owner(cwd)
     claude = bool(shutil.which("claude", path=env.get("PATH")) or (home / ".local/bin/claude").exists())
     text = render(_tilde(found.memory, home), found.why, owner, claude, date.today().isoformat())
+    try:                                            # what is written must read back as meant
+        back = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        out(f"aletheia init: could not write a valid config ({e}); nothing written")
+        return 1
+    if (back.get("memory") != _tilde(found.memory, home) or set(back) != {"memory", "mode", *TABLES}
+            or back["fly"] or back["github"].get("full_owners") or back["supabase"].get("full")):
+        out("aletheia init: the config did not read back as written; nothing written")
+        return 1
     fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)

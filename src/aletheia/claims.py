@@ -11,8 +11,10 @@ the model to be found: the same move as turning an auditor's finding into an inv
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
+import re
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -53,7 +55,9 @@ class Claim:
 
     def __post_init__(self):
         if not self.id:
-            key = json.dumps([self.source, self.kind, self.target, self.expected], sort_keys=True)
+            # default=str: a hand-written TOML date or time in `expected` must not crash the
+            # scan (the checker then reports it as an expected value it cannot read)
+            key = json.dumps([self.source, self.kind, self.target, self.expected], sort_keys=True, default=str)
             self.id = "c-" + hashlib.sha1(key.encode()).hexdigest()[:10]
 
     @property
@@ -243,15 +247,18 @@ class Extractor:
                 entry = {"claims": entry}
             if not isinstance(entry, dict):
                 entry = {}
-            for o in entry.get("other") or []:
+            def listed(k):              # a cached field of the wrong type is read as empty
+                v = entry.get(k)
+                return v if isinstance(v, list) else []
+            for o in listed("other"):
                 if isinstance(o, dict) and isinstance(o.get("line"), int) and 1 <= o["line"] <= len(s.lines):
                     self.other.append(self._other(s, o, o["line"]))
-            for d in entry.get("dropped") or []:
+            for d in listed("dropped"):
                 if isinstance(d, dict):
                     self.dropped.append(self._drop(s, d, d.get("line", 0), str(d.get("why", "dropped"))))
             # One gate for fresh answers and cached ones alike (the cache is state on disk, not
             # authority): the quote is this line of this snapshot, and the subject is on it.
-            for c in entry.get("claims") or []:
+            for c in listed("claims"):
                 line = c.get("line") if isinstance(c, dict) else None
                 if (isinstance(line, int) and 1 <= line <= len(s.lines) and isinstance(c.get("target"), str)
                         and isinstance(c.get("kind"), str) and c.get("source") == s.name
@@ -269,7 +276,10 @@ def load_pinned(path: Path) -> list[Claim]:
     if text is None:
         return []
     items = tomllib.loads(text).get("claim", [])
+    items = [c for c in items if isinstance(c, dict)] if isinstance(items, list) else []
     for c in items:
+        if isinstance(c.get("expected"), (datetime.date, datetime.time)):
+            c["expected"] = c["expected"].isoformat()   # TOML dates are not JSON; no checker reads them
         c.setdefault("source", "claims.toml")
         c.setdefault("line", 0)
         c.setdefault("quote", "")
@@ -327,65 +337,97 @@ def pin(path: Path, claim: Claim) -> None:
     append_line(path, "\n" + _block(claim))
 
 
+def _item_ids(item: Any, owner: str) -> set[str]:
+    """The ids one parsed ``[[claim]]`` table answers to: its own, and, for a GitHub target
+    written "?/name", the id it gets once [github] owner fills the owner in (the id the
+    report prints)."""
+    if not isinstance(item, dict):
+        return set()
+    out = set()
+    for c in _from_json([{"source": "claims.toml", "line": 0, "quote": "", **item}], origin="pinned"):
+        out.add(c.id)
+        if owner and c.provider == "github" and c.target.startswith("?/"):
+            out.add(Claim(c.source, c.line, c.quote, c.kind, f"{owner}/{c.target[2:]}", c.expected).id)
+    return out
+
+
 def _ids(block: str, owner: str) -> set[str]:
-    """The ids a block answers to: its own, and, for a GitHub target written "?/name",
-    the id it gets once [github] owner fills the owner in (the id the report prints)."""
     try:
         items = tomllib.loads(block).get("claim", [])
     except tomllib.TOMLDecodeError:
         return set()
-    out = set()
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
-        for c in _from_json([{"source": "claims.toml", "line": 0, "quote": "", **item}], origin="pinned"):
-            out.add(c.id)
-            if owner and c.provider == "github" and c.target.startswith("?/"):
-                out.add(Claim(c.source, c.line, c.quote, c.kind, f"{owner}/{c.target[2:]}", c.expected).id)
-    return out
+    return set().union(*(_item_ids(i, owner) for i in items)) if isinstance(items, list) else set()
 
 
-def _blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
-    """claims.toml as (head, [(block, tail)]): a block runs from its ``[[claim]]`` line to
-    its last key; the comments and blank lines after it (``tail``) usually introduce the
-    NEXT block, so they stay when a block is replaced or removed."""
+CLAIM_HEADER = re.compile(r"\s*\[\[\s*claim\s*\]\]\s*(#.*)?")
+TABLE_HEADER = re.compile(r"\s*\[")
+
+
+def _blocks(text: str) -> tuple[str, list[tuple[bool, str, str]]]:
+    """claims.toml as (head, [(is_claim, block, tail)]). A claim block runs from its
+    ``[[claim]]`` line to its last key; any other table header starts a block that is never
+    touched. The comments and blank lines after a block (``tail``) usually introduce the NEXT
+    one, so they stay when a block is replaced or removed. This is a reading of the layout,
+    not a TOML parser: ``repin`` checks the result by parsing it."""
     head: list[str] = []
-    blocks: list[list[str]] = []
+    blocks: list[tuple[bool, list[str]]] = []
     for ln in text.splitlines(keepends=True):
-        if ln.strip() == "[[claim]]":
-            blocks.append([ln])
+        if CLAIM_HEADER.fullmatch(ln.rstrip("\r\n")):
+            blocks.append((True, [ln]))
+        elif TABLE_HEADER.match(ln) and not ln.lstrip().startswith("[[claim"):
+            blocks.append((False, [ln]))
         elif blocks:
-            blocks[-1].append(ln)
+            blocks[-1][1].append(ln)
         else:
             head.append(ln)
     out = []
-    for b in blocks:
+    for is_claim, b in blocks:
         n = len(b)
         while n > 1 and (not b[n - 1].strip() or b[n - 1].lstrip().startswith("#")):
             n -= 1
-        out.append(("".join(b[:n]), "".join(b[n:])))
+        out.append((is_claim, "".join(b[:n]), "".join(b[n:])))
     return "".join(head), out
 
 
 def repin(path: Path, id_: str, new: Claim | None, owner: str = "") -> bool:
-    """Replace the pinned claim ``id_`` with ``new`` (None: remove it). Everything else in
-    the file, comments included, is kept byte for byte. False if no block has that id."""
+    """Replace the pinned claim ``id_`` with ``new`` (None: remove it); a duplicate of it
+    goes too. Everything else in the file, comments included, is kept byte for byte.
+    False if no block has that id. The result is parsed and must hold exactly the same
+    tables and claims as before, minus this one (plus ``new``): a layout this reading does
+    not understand is refused, and nothing is written."""
     text = read_text(path)
     if text is None:
         return False
+    before = tomllib.loads(text)
     head, blocks = _blocks(text)
     out, found = [head], False
-    for block, tail in blocks:
-        if not found and id_ in _ids(block, owner):
+    new_block = _block(new) if new is not None else ""
+    for is_claim, block, tail in blocks:
+        if is_claim and id_ in _ids(block, owner):
+            if not found and new is not None:
+                out.append(new_block)
             found = True
-            if new is not None:
-                out.append(_block(new))
         else:
             out.append(block)
         out.append(tail)
     if not found:
+        if any(id_ in _item_ids(i, owner) for i in before.get("claim", [])):
+            raise ValueError(f"{id_} is pinned in {path.name}, but in a layout this rewrite does not "
+                             "understand; edit it by hand (nothing was written)")
         return False
     data = "".join(out)
-    tomllib.loads(data)                       # the whole file must still parse
+    after = tomllib.loads(data)
+    want, placed = [], False
+    for item in before.get("claim", []):
+        if id_ in _item_ids(item, owner):
+            if not placed and new is not None:
+                want.append(tomllib.loads(new_block)["claim"][0])
+            placed = True
+        else:
+            want.append(item)
+    rest = lambda d: {k: v for k, v in d.items() if k != "claim"}
+    if after.get("claim", []) != want or rest(after) != rest(before):
+        raise ValueError(f"{path.name} has a layout this rewrite does not understand; "
+                         "edit it by hand (nothing was written)")
     write_atomic(path, data.encode(), path.stat().st_mode & 0o777)
     return True

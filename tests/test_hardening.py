@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -203,6 +204,16 @@ class GroundingTest(Base):
             model.fit({"claims": [{"kind": 1}], "other": []}, CLAIMS_SCHEMA)       # a bad claim still fails
         run = engine.scan(self.cfg, Scripted())
         self.assertEqual(run["outside_vocabulary"], [])
+
+    def test_a_cache_field_of_the_wrong_type_is_read_as_empty(self):
+        engine.scan(self.cfg, FakeModel(self.mem))
+        cache = self.cfg.state / "claims-cache.json"
+        data = json.loads(cache.read_text())
+        for k in data:
+            data[k] = {"claims": 5, "dropped": "x", "other": {"a": 1}}
+        cache.write_text(json.dumps(data))
+        run = engine.scan(self.cfg, FakeModel(self.mem))
+        self.assertEqual((run["sent_to_model"], run["results"], run["outside_vocabulary"]), (0, [], []))
 
     def test_one_model_call_per_file(self):
         m = Scripted()
@@ -731,6 +742,57 @@ class PinFollowTest(Base):
 
 
 
+    def test_a_pin_does_not_follow_a_fix_to_the_line_that_took_its_number(self):
+        lines = self.shop.read_text().splitlines(keepends=True)
+        lines.insert(15, "- Notes live in `mara-bakes/reading-notes` (public, not archived).\n")
+        self.shop.write_text("".join(lines))
+        notes = lines[15].strip()
+        m = Scripted({"project_bakery_shop.md": [{"source": "x", "line": 16, "quote": notes,
+                      "kind": "github.repo.visibility", "target": "mara-bakes/reading-notes", "expected": "public"}]},
+                     rewrite=lambda i: "- Notes live in `mara-bakes/reading-notes` (private, archived)."
+                     if "reading-notes" in i["line"] else None)
+        run = engine.scan(self.cfg, m, apply_fixes=True)
+        self.assertEqual(run["pins"], [])
+        vis = self.pinned()["github.repo.visibility"]
+        self.assertEqual((vis.expected, vis.quote), ("private", self.lines(self.shop)[16].strip()))
+        res = {r["claim"]["target"]: r for r in engine.scan(self.cfg, None)["results"]}
+        self.assertEqual(res["mara-bakes/crumb"]["claim"]["line"], 17)          # re-anchored on its quote
+        self.assertEqual(res["mara-bakes/crumb"]["verdict"]["status"], CONTRADICTED)
+
+    def _toml_with(self, text):
+        self.toml.write_text(text)
+        return [c.target for c in load_pinned(self.toml)]
+
+    def test_hand_edited_layouts_keep_every_other_table(self):
+        a = '[[claim]]  # first\nkind = "fly.app.exists"\ntarget = "a"\nexpected = true\n'
+        meta = '\n[meta]\nowner = "me"\n\n'
+        b = '[[ claim ]]\nkind = "fly.app.exists"\ntarget = "b"\nexpected = true\n'
+        self.assertEqual(self._toml_with(a + meta + b), ["a", "b"])
+        ida, idb = (c.id for c in load_pinned(self.toml))
+        self.assertTrue(claims.repin(self.toml, idb, None))
+        self.assertEqual([c.target for c in load_pinned(self.toml)], ["a"])
+        self.assertIn('owner = "me"', self.toml.read_text())
+        self.assertTrue(claims.repin(self.toml, ida, None))
+        self.assertEqual(tomllib.loads(self.toml.read_text()), {"meta": {"owner": "me"}})
+
+    def test_duplicates_go_together_and_unknown_layouts_are_refused(self):
+        a = '[[claim]]\nkind = "fly.app.exists"\ntarget = "a"\nexpected = true\n'
+        self._toml_with(a + "\n" + a)
+        cid = load_pinned(self.toml)[0].id
+        self.assertTrue(claims.repin(self.toml, cid, None))
+        self.assertEqual(load_pinned(self.toml), [])
+        self._toml_with('claim = [{ kind = "fly.app.exists", target = "a", expected = true }]\n')
+        before = self.toml.read_text()
+        with self.assertRaises(ValueError):
+            claims.repin(self.toml, cid, None)
+        self.assertEqual(self.toml.read_text(), before)
+
+    def test_a_toml_date_in_expected_does_not_crash_the_scan(self):
+        self._toml_with('[[claim]]\nkind = "fly.app.exists"\ntarget = "a"\nexpected = 2026-01-01\n')
+        run = engine.scan(self.cfg, None)
+        self.assertEqual(run["results"][0]["verdict"]["status"], UNVERIFIABLE)
+
+
 class InitTest(unittest.TestCase):
     """A first config for a new user: found, valid, honest about what is missing."""
 
@@ -826,6 +888,18 @@ class InitTest(unittest.TestCase):
         code, out = self.go()
         self.assertEqual(code, 0, out)
         self.assertIn("aletheia init --memory .", out)
+
+
+    def test_a_folder_name_cannot_add_keys_to_the_config(self):
+        evil = self.home / 'nl\nstate = "/tmp/elsewhere"' / "app"
+        evil.mkdir(parents=True)
+        (evil / "CLAUDE.md").write_text("# x\n")
+        self.cfg = evil / "aletheia.toml"
+        code, out = self.go(cwd=evil)
+        self.assertEqual(code, 0, out)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            cfg = engine.load_config(self.cfg)
+        self.assertEqual(cfg.state, evil / ".aletheia")
 
 
 class CliSurfaceTest(unittest.TestCase):

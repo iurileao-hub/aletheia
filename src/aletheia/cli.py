@@ -20,6 +20,7 @@ from . import __version__, engine, fix
 from .checkers import CONTRADICTED, SHAPE, BadExpected, check
 from .claims import KINDS, Claim, pin, repin
 from .engine import shown
+from .memory import norm
 from .ledger import Ledger
 from .model import ModelError, make_runner
 from .safefs import read_text
@@ -124,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                 for f2 in ledger.state().values():
                     c2 = f2.get("claim") or {}
                     if (f2.get("status") == "open" and c2.get("origin") == "pinned"
-                            and c2.get("source") == p.source and c2.get("line") == p.line):
+                            and c2.get("source") == p.source
+                            and norm(str(c2.get("quote", ""))) == norm(p.old)):    # its own text was rewritten
                         try:
                             v2 = v if c2.get("id") == claim.id else check(_claim(c2), clients, cfg.context)
                         except ValueError:
