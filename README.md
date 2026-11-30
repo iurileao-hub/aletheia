@@ -33,8 +33,8 @@ comes from an API call whose request and status code are printed as evidence.
 **Nothing the model says is taken as given.** Each claim must quote a line that is really
 in the file, and the claim's subject must be written on that line; the stored quote and
 line number come from the file, never from the model. A rewrite must be exactly one line
-that still names the subject. A claim that fails these checks is dropped and counted in
-the report. One thing no deterministic check can catch is a model that misreads a value
+that still names the subject. A claim that fails these checks is dropped, and the report
+lists each one with its line and the reason, so you can see what was read and not checked. One thing no deterministic check can catch is a model that misreads a value
 (takes "private" for "public"). That is why every verdict carries its evidence and fixes
 are proposed by default.
 
@@ -169,11 +169,31 @@ model receives it. Read an `aletheia.toml` you did not write before you run it.
 
 ## What it checks today
 
-| Provider | Claims |
+| Provider | Claims (kind, as `claims.toml` and the report name it) |
 |---|---|
-| Fly.io (Machines API) | app exists · machine count / started · region |
-| GitHub | repo exists · visibility · archived · default branch |
-| Supabase (Management API) | project exists · status (active/paused) · region |
+| Fly.io (Machines API) | app exists `fly.app.exists` · machine count / started `fly.app.machines` · region `fly.app.region` |
+| GitHub | repo exists `github.repo.exists` · visibility `github.repo.visibility` · archived `github.repo.archived` · default branch `github.repo.default_branch` |
+| Supabase (Management API) | project exists `supabase.project.exists` · status (active/paused) `supabase.project.status` · region `supabase.project.region` |
+
+The model can only return these kinds, so anything else memory says (another service,
+another field) is not read at all, and not counted.
+
+## Writing memory it can read
+
+You do not write claims; the model reads them out of ordinary prose (not only English). What
+it needs is that **one line states the fact and names its subject**, because that line is
+what is checked and, if the world disagrees, what gets rewritten.
+
+| Read and checked | Dropped (listed in the report as *dropped readings*) |
+|---|---|
+| `- The API runs on Fly as crumb-api, scaled to zero.` | `## crumb-api` and, under it, `- Scaled to zero.` |
+| `- mara-bakes/crumb is private.` | `- The repo is mara-bakes/crumb.` then `- It is private.` |
+| `\| crumb-web \| Fly \| gru \| 2 machines \|` (a table row) | what a sentence says after it wraps onto the next line |
+| `- Deploys to https://crumb-api.fly.dev` | |
+
+A repo named without its owner (`the crumb repo`) is resolved with `[github] owner`.
+Memory is read from the `*.md` files directly in the `memory` folder (not its subfolders);
+symlinks are not followed.
 
 ## Origin
 

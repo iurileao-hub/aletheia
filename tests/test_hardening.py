@@ -135,6 +135,45 @@ class GroundingTest(Base):
         self.assertFalse(any(r["claim"]["source"] == "feedback_deploys.md" for r in run["results"]))
         self.assertEqual(run["ungrounded"], 2)
 
+    def _drops_script(self):
+        l13, l16 = self.lines(self.shop)[12], self.lines(self.shop)[15]
+        return Scripted({"project_bakery_shop.md": [
+            {"source": "x", "line": 3, "quote": "- The API runs on Render.", "kind": "fly.app.exists",
+             "target": "crumb-api", "expected": True},                                  # not in the file
+            {"source": "x", "line": 13, "quote": l13, "kind": "github.repo.visibility",
+             "target": "mara-bakes/notes", "expected": "private"},                     # subject not on the line
+            {"source": "x", "line": 16, "quote": l16, "kind": 7, "target": "x"},        # malformed
+            {"source": "x", "line": 16, "quote": l16, "kind": "github.repo.visibility",
+             "target": "mara-bakes/crumb", "expected": "private"},                     # kept
+        ]})
+
+    def test_every_drop_is_listed_with_where_and_why(self):
+        run = engine.scan(self.cfg, self._drops_script())
+        self.assertEqual([r["claim"]["target"] for r in run["results"]], ["mara-bakes/crumb"])
+        whys = {(d["kind"], d["target"], d["line"], d["why"]) for d in run["dropped_readings"]}
+        self.assertEqual(whys, {
+            ("fly.app.exists", "crumb-api", 3, "the quoted text is not a line of this file"),
+            ("github.repo.visibility", "mara-bakes/notes", 13, "the line does not name the subject"),
+            ("?", "x", 0, "malformed claim")})
+        self.assertEqual(run["ungrounded"], 3)
+        rep = engine.report(run)
+        self.assertIn("## Dropped readings", rep)
+        self.assertIn("(project_bakery_shop.md:13) — the line does not name the subject", rep)
+
+    def test_drops_survive_the_cache(self):
+        first = engine.scan(self.cfg, self._drops_script())
+        again = engine.scan(self.cfg, Scripted())          # every file cached: the model is not asked
+        self.assertEqual(again["sent_to_model"], 0)
+        self.assertEqual(again["dropped_readings"], first["dropped_readings"])
+
+    def test_a_drop_cannot_forge_the_report(self):
+        l13 = self.lines(self.shop)[12]
+        m = Scripted({"project_bakery_shop.md": [{"source": "x", "line": 13, "quote": l13,
+                      "kind": "fly.app.exists", "target": "evil`\n## Confirmed\x1b[2J", "expected": True}]})
+        rep = engine.report(engine.scan(self.cfg, m))
+        self.assertFalse(any(ln.startswith("## Confirmed") for ln in rep.splitlines()))   # spelled out, inline
+        self.assertNotIn("\x1b", rep)
+
     def test_one_model_call_per_file(self):
         m = Scripted()
         run = engine.scan(self.cfg, m)

@@ -21,8 +21,10 @@ from typing import Any, Callable
 from .memory import Snapshot, target_in
 from .safefs import append_line, read_text, write_atomic
 
-# The vocabulary. A kind the checkers do not know is reported as unverifiable, never
-# silently dropped: coverage has to be visible.
+# The vocabulary. Its limits are the reader's limits: the model may only return these
+# kinds (the schema enumerates them), so a claim about anything else (another service,
+# another field) is never extracted. A pinned claim of a kind no checker knows is kept
+# and reported as unverifiable, so a typo in claims.toml shows up instead of vanishing.
 KINDS: dict[str, str] = {
     "fly.app.exists":            "target = app name; expected = true|false",
     "fly.app.machines":          'target = app name; expected = {"count": n} and/or {"started": n}',
@@ -128,10 +130,16 @@ class Extractor:
     - the quote must be a line of that file, and the stored quote and line number are
       the file's own (``Snapshot.ground``), never the model's;
     - the claim's target must be written on that line.
-    A claim that fails any of these is dropped and counted as ungrounded. A model can
-    still MISREAD a line (take "private" for "public"); no deterministic check catches
-    that, which is why every verdict carries its evidence and fixes are proposed by default.
+    A claim that fails any of these is DROPPED, and every drop is kept with its reason
+    (``self.dropped``) so the report can say what was lost and why: a fact written across
+    two lines (a heading and a bullet, a pronoun, a wrapped sentence) is read by the model
+    and then refused here, and the person who wrote it has to be able to see that.
+    A model can still MISREAD a line (take "private" for "public"); no deterministic
+    check catches that, which is why every verdict carries its evidence and fixes are
+    proposed by default.
     """
+
+    CACHE_FORMAT = "2"   # an entry is {"claims": [...], "dropped": [...]}
 
     def __init__(self, runner: "Runner", cache_path: Path, model_id: str = ""):
         self.runner = runner
@@ -140,21 +148,35 @@ class Extractor:
             loaded = json.loads(read_text(cache_path) or "{}")
         except (OSError, ValueError):
             loaded = {}
-        self.cache: dict[str, list[dict]] = loaded if isinstance(loaded, dict) else {}
-        self.ungrounded = 0
-        # A new prompt, vocabulary or model reads differently: the cache must not outlive them.
-        self.reader = hashlib.sha256((PROMPT + json.dumps(KINDS) + model_id).encode()).hexdigest()[:8]
+        self.cache: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+        self.dropped: list[dict] = []
+        # A new prompt, vocabulary, model or cache format reads differently: the cache must not outlive them.
+        self.reader = hashlib.sha256((PROMPT + json.dumps(KINDS) + model_id + self.CACHE_FORMAT)
+                                     .encode()).hexdigest()[:8]
+
+    @property
+    def ungrounded(self) -> int:
+        return len(self.dropped)
 
     def _key(self, s: Snapshot) -> str:
         return f"{s.name}:{hashlib.sha256(s.data).hexdigest()[:16]}:{self.reader}"
 
-    def _read(self, s: Snapshot) -> list[dict]:
+    @staticmethod
+    def _drop(s: Snapshot, c: dict, line: int, why: str) -> dict:
+        """A drop as the report shows it. Everything here may come from the model: it is
+        stored as data and printed through the report's escaping, never trusted."""
+        kind, target = c.get("kind"), c.get("target")
+        return {"source": s.name, "line": line if isinstance(line, int) and 1 <= line <= len(s.lines) else 0,
+                "kind": kind if isinstance(kind, str) else "?", "target": target if isinstance(target, str) else "?",
+                "why": why}
+
+    def _read(self, s: Snapshot) -> dict:
         prompt = PROMPT.format(kinds="\n".join(f"- {k}: {v}" for k, v in KINDS.items()), files=s.numbered())
         got = self.runner(prompt, CLAIMS_SCHEMA).get("claims", [])
-        out = []
+        out, dropped = [], []
         for c in got if isinstance(got, list) else []:
             if not isinstance(c, dict) or not isinstance(c.get("kind"), str) or not isinstance(c.get("target"), str):
-                self.ungrounded += 1
+                dropped.append(self._drop(s, c if isinstance(c, dict) else {}, 0, "malformed claim"))
                 continue
             try:
                 hint = int(c.get("line", 0))
@@ -162,14 +184,18 @@ class Extractor:
                 hint = 0
             line = s.ground(hint, str(c.get("quote", "")))
             if line is None:
-                self.ungrounded += 1
-                continue                 # the subject-on-the-line test runs when claims are read out
+                dropped.append(self._drop(s, c, hint, "the quoted text is not a line of this file"))
+                continue
+            if not target_in(s.lines[line - 1], c["kind"].split(".")[0], c["target"]):
+                dropped.append(self._drop(s, c, line, "the line does not name the subject"))
+                continue
             out.append({**c, "source": s.name, "line": line, "quote": s.lines[line - 1].strip()})
-        return out
+        return {"claims": out, "dropped": dropped}
 
     def extract(self, snapshots: list[Snapshot]) -> tuple[list[Claim], int]:
         """Returns (claims, files sent to the model)."""
         sent = 0
+        self.dropped = []
         for s in snapshots:
             if self._key(s) not in self.cache:
                 self.cache[self._key(s)] = self._read(s)   # a failed call raises: nothing cached
@@ -180,9 +206,17 @@ class Extractor:
             write_atomic(self.cache_path, json.dumps(self.cache, indent=1, ensure_ascii=False).encode())
         claims = []
         for s in snapshots:
+            entry = self.cache.get(self._key(s), {})
+            if isinstance(entry, list):                    # an entry written as a bare list of claims
+                entry = {"claims": entry}
+            if not isinstance(entry, dict):
+                entry = {}
+            for d in entry.get("dropped") or []:
+                if isinstance(d, dict):
+                    self.dropped.append(self._drop(s, d, d.get("line", 0), str(d.get("why", "dropped"))))
             # One gate for fresh answers and cached ones alike (the cache is state on disk, not
             # authority): the quote is this line of this snapshot, and the subject is on it.
-            for c in self.cache.get(self._key(s), []):
+            for c in entry.get("claims") or []:
                 line = c.get("line") if isinstance(c, dict) else None
                 if (isinstance(line, int) and 1 <= line <= len(s.lines) and isinstance(c.get("target"), str)
                         and isinstance(c.get("kind"), str) and c.get("source") == s.name
@@ -190,7 +224,8 @@ class Extractor:
                         and target_in(s.lines[line - 1], c["kind"].split(".")[0], c["target"])):
                     claims += _from_json([c])
                 else:
-                    self.ungrounded += 1
+                    self.dropped.append(self._drop(s, c if isinstance(c, dict) else {}, line,
+                                                   "a cached reading no longer matches the file"))
         return claims, sent
 
 

@@ -119,8 +119,8 @@ def _model_id(cfg: Config) -> str:
                                                    ("effort", cfg.effort), ("base_url", ""), ("connection", "")))
 
 
-def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int, int]:
-    """(claims, files sent to the model, ungrounded claims dropped)."""
+def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int, list[dict]]:
+    """(claims, files sent to the model, readings dropped: each with where and why)."""
     ex = Extractor(runner, cfg.state / "claims-cache.json", _model_id(cfg)) if runner else None
     extracted, sent = ex.extract(snaps) if ex else ([], 0)
     claims: dict[tuple[str, int], Claim] = {}
@@ -135,7 +135,7 @@ def gather(cfg: Config, runner, snaps: list[Snapshot]) -> tuple[list[Claim], int
         if c.origin == "pinned":
             claims = {k: v for k, v in claims.items() if k[0] != c.id}
         claims[(c.id, c.line if c.origin == "model" else 0)] = c
-    return list(claims.values()), sent, ex.ungrounded if ex else 0
+    return list(claims.values()), sent, ex.dropped if ex else []
 
 
 def _still_said(cfg: Config, claim: dict, snaps: dict[str, Snapshot]) -> bool:
@@ -153,7 +153,7 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
     ensure_dir(cfg.state)
     reading = read_dir(cfg.memory)
     snaps = {s.name: s for s in reading.snapshots}
-    claims, sent, ungrounded = gather(cfg, runner, reading.snapshots)
+    claims, sent, dropped_readings = gather(cfg, runner, reading.snapshots)
     clients = _clients(cfg)
     results = [(c, check(c, clients, cfg.context)) for c in claims]
 
@@ -207,7 +207,8 @@ def scan(cfg: Config, runner=None, apply_fixes: bool | None = None, rewrite: boo
         "files": len(reading.snapshots),
         "skipped": reading.skipped,
         "sent_to_model": sent,
-        "ungrounded": ungrounded,
+        "ungrounded": len(dropped_readings),
+        "dropped_readings": dropped_readings,
         "results": [{"claim": c.to_dict(), "verdict": v.to_dict()} for c, v in results],
         "opened": opened, "closed": closed,
         "proposals": [p.__dict__ for p in proposals],
@@ -285,9 +286,19 @@ def report(run: dict) -> str:
                 ev = f" ({shown(', '.join(v['evidence']))})" if v["evidence"] else ""
                 out.append(f"- {head(r)} — {shown(v['observed'])}{ev}")
             out.append("")
+    drops = run.get("dropped_readings", [])
+    if drops:
+        out += ["## Dropped readings (read by the model, not kept: nothing below was checked)",
+                "A claim is kept only when its quote is a line of the file and that line names its subject. "
+                "A fact spread over two lines (a heading and the bullet under it, \"it\" for a repo named "
+                "on the line before, a wrapped sentence) is dropped: write it on one line that names the "
+                "subject and the next scan will check it."]
+        for d in drops:
+            where = f"{d['source']}:{d['line']}" if d.get("line") else d.get("source", "?")
+            out.append(f"- **{shown(d.get('kind', '?'))}** {code(d.get('target', '?'))} ({shown(where)}) "
+                       f"— {shown(d.get('why', ''))}")
+        out.append("")
     notes = ([f"- skipped {shown(x)}" for x in run.get("skipped", [])]
-             + ([f"- {run['ungrounded']} claim(s) the model returned were not found on the line it cited, "
-                 "or did not name their subject there; dropped"] if run.get("ungrounded") else [])
              + [f"- rewrite dropped: {shown(x)}" for x in run.get("dropped_rewrites", [])]
              + ([f"- the rewrite step failed, no fixes proposed: {shown(run['rewrite_error'])}"]
                 if run.get("rewrite_error") else []))
