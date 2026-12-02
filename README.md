@@ -43,7 +43,7 @@ mean "this token cannot see it"; a missing credential means "we could not look";
 without the field we need is not evidence. Those are *unverifiable*, never *contradicted*.
 "Does not exist" needs positive evidence: the complete app list of a Fly organization you
 declare, a GitHub owner you declare your token sees in full (and whose token scopes do not
-say otherwise), or a Supabase project list you declare complete.
+say otherwise), or a Supabase project list or Vercel scope you declare complete.
 
 **Propose by default, fix on request.** For each contradicted line, Aletheia proposes the
 corrected line. With `--apply` (or `[fix] auto = true`) it rewrites the line itself and
@@ -76,7 +76,8 @@ What we run and recommend:
 Connector policies filter paths, not HTTP methods, so the token itself must be read-only:
 that is the difference between an auditor and something that can change what it audits.
 Supabase is checked in `direct` mode only: its management token gives full access to the
-account, and we would rather not put that behind an auditor.
+account, and we would rather not put that behind an auditor. A Vercel token is scoped to an
+account or a team, not to reading, so the same caution applies: prefer `direct` mode for it.
 
 Claude Code reaches the model through the Anthropic connector with no key in the Sprite:
 
@@ -100,8 +101,9 @@ aletheia scan
 folder or a parent, or, in a project that only has a `CLAUDE.md`, the top-level `.md` files of
 the folder; `--memory <folder>` for anything else), reads your GitHub owner from
 the git remote, and tells you which tokens are set and what each missing one costs. It
-never prints a token, never overwrites a config, and never guesses the three settings that
-turn a 404 into "does not exist" (`[fly] org`, `[github] full_owners`, `[supabase] full`):
+never prints a token, never overwrites a config, and never guesses the settings that
+turn a 404 into "does not exist" (`[fly] org`, `[github] full_owners`, `[supabase] full`,
+`[vercel] full`):
 those stay commented out, with what each one claims about your access. With no token at
 all, public GitHub repos are still checked; everything else comes back *unverifiable*,
 which the report says plainly.
@@ -175,6 +177,10 @@ full_owners = ["you"]        # your token sees every repo of these owners: a 404
 [supabase]
 full = false                 # true: the token's project list is every project memory can name
 
+[vercel]
+team = "team_..."            # leave out for a personal account
+full = false                 # true: the token sees every project and alias of that scope
+
 [model]
 backend = "claude-code"      # or "openai-compatible" (any /chat/completions provider)
 name = "opus"
@@ -186,8 +192,9 @@ effort = "high"
 auto = false                 # true = rewrite contradicted lines with a marker
 ```
 
-In `direct` mode tokens come from `FLY_API_TOKEN`, `GITHUB_TOKEN` and
-`SUPABASE_ACCESS_TOKEN`, and each goes only to its own provider's API host.
+In `direct` mode tokens come from `FLY_API_TOKEN`, `GITHUB_TOKEN`, `SUPABASE_ACCESS_TOKEN`
+and `VERCEL_TOKEN`, and each goes only to its own provider's API host. The model that reads
+memory never receives them: they are removed from its environment.
 
 Exit status: `0` every verifiable claim held · `1` memory contradicts the world ·
 `2` usage or configuration error · `3` nothing was verified (a skipped file, a failed
@@ -211,8 +218,9 @@ model receives it. Read an `aletheia.toml` you did not write before you run it.
 | Fly.io (Machines API) | app exists `fly.app.exists` · machine count / started `fly.app.machines` · region `fly.app.region` |
 | GitHub | repo exists `github.repo.exists` · visibility `github.repo.visibility` · archived `github.repo.archived` · default branch `github.repo.default_branch` |
 | Supabase (Management API) | project exists `supabase.project.exists` · status (active/paused) `supabase.project.status` · region `supabase.project.region` |
+| Vercel | project exists `vercel.project.exists` · repo it deploys from `vercel.project.git_repo` · production branch `vercel.project.production_branch` · alias or domain exists `vercel.alias.exists` |
 
-Anything else memory says about the present state of a service (Vercel, a domain, a Fly
+Anything else memory says about the present state of a service (AWS, a domain, a Fly
 secret) is read too, but not checked: the report lists it under *Outside the vocabulary*,
 so you can see what this tool does not cover yet.
 
@@ -229,7 +237,9 @@ what is checked and, if the world disagrees, what gets rewritten.
 | `\| crumb-web \| Fly \| gru \| 2 machines \|` (a table row) | what a sentence says after it wraps onto the next line |
 | `- Deploys to https://crumb-api.fly.dev` | |
 
-A repo named without its owner (`the crumb repo`) is resolved with `[github] owner`.
+A repo named without its owner (`the crumb repo`) is resolved with `[github] owner`. That
+owner is a guess, so a 404 for it is never read as "does not exist": write the owner on the
+line when you want absence proven.
 Memory is read from the `*.md` files directly in the `memory` folder (not its subfolders);
 symlinks are not followed.
 

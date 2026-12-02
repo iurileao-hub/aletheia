@@ -275,7 +275,7 @@ class FixSafetyTest(Demo):
 
 class CheckerDisciplineTest(unittest.TestCase):
     def claim(self, kind, target, expected):
-        return Claim("m.md", 1, "q", kind, target, expected)
+        return Claim("m.md", 1, f"`{target}`", kind, target, expected)
 
     def test_github_404_is_absence_only_for_a_declared_owner(self):
         c = FixtureClient("github", {"github /repos/o/r": {"status": 404}})

@@ -43,8 +43,10 @@ API_BASE = {
     "fly": "https://api.machines.dev",
     "github": "https://api.github.com",
     "supabase": "https://api.supabase.com",
+    "vercel": "https://api.vercel.com",
 }
-TOKEN_ENV = {"fly": "FLY_API_TOKEN", "github": "GITHUB_TOKEN", "supabase": "SUPABASE_ACCESS_TOKEN"}
+TOKEN_ENV = {"fly": "FLY_API_TOKEN", "github": "GITHUB_TOKEN", "supabase": "SUPABASE_ACCESS_TOKEN",
+             "vercel": "VERCEL_TOKEN"}
 SPRITE_GATEWAY = "https://api.sprites.dev/v1/gateway"
 USER_AGENT = f"aletheia/{__version__}"
 GATEWAY_HOST = "api.sprites.dev"
@@ -53,7 +55,7 @@ CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,100}")
 MAX_BODY = 5_000_000
 # A connector serves a provider if it is that provider's native connector, or a Custom API
 # connector pointed at that provider's official host.
-NATIVE = {"fly": "fly", "github": "github", "supabase": None}
+NATIVE = {"fly": "fly", "github": "github", "supabase": None, "vercel": None}
 
 
 class NoAccess(Exception):

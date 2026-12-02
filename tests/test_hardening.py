@@ -339,7 +339,7 @@ class LedgerTest(Base):
 
 class EvidenceTest(unittest.TestCase):
     def claim(self, kind, target, expected):
-        return Claim("m.md", 1, "q", kind, target, expected)
+        return Claim("m.md", 1, f"`{target}`", kind, target, expected)
 
     def gh(self, status=200, body=None, headers=None):
         return {"github": FixtureClient("github", {"github /repos/o/r": {"status": status, "body": body,

@@ -44,6 +44,12 @@ def _repo(claim: Claim, client: Client, ctx: Context):
         # GitHub answers 404 both for "no such repo" and "this token cannot see it".
         # Only an owner declared as fully visible turns a 404 into absence, and only if the
         # token's own scopes do not say otherwise.
+        # An owner filled in from [github] owner (the line names only the repo) is a guess, and a
+        # guess is no basis for absence: a third-party project mentioned by name alone would get
+        # your owner prepended, and its 404 would read as "does not exist".
+        if not re.search(r"(?<![A-Za-z0-9-])" + re.escape(owner) + r"\s*/", claim.quote, re.I):
+            return None, [r.evidence], (f'404 for "{claim.target}", but the owner "{owner}" is not written on the '
+                                        "line (it was filled in from [github] owner); absence not proven")
         if client.authenticated and owner.lower() in {o.lower() for o in ctx.github_full_owners}:
             hidden = _scopes_hide_private(r.headers)
             if hidden:

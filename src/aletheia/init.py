@@ -11,8 +11,9 @@ What it looks for, in order:
            Claude Code memories it can see and asks for --memory.
   github   the owner of this folder's `origin` remote, to fill in "?/repo".
   reader   the `claude` CLI.
-  tokens   whether FLY_API_TOKEN / GITHUB_TOKEN / SUPABASE_ACCESS_TOKEN are set (never their value).
-What it never guesses: [fly] org, [github] full_owners, [supabase] full. Each turns a
+  tokens   whether FLY_API_TOKEN / GITHUB_TOKEN / SUPABASE_ACCESS_TOKEN / VERCEL_TOKEN are set
+           (never their value).
+What it never guesses: [fly] org, [github] full_owners, [supabase] full, [vercel] full. Each turns a
 404 or a missing entry into "does not exist", so a wrong guess would report live things as
 gone. They are written commented out, with what each one claims about your access.
 """
@@ -31,7 +32,7 @@ from pathlib import Path
 
 from .transport import TOKEN_ENV
 
-TABLES = ("github", "fly", "supabase", "model", "fix")
+TABLES = ("github", "fly", "supabase", "vercel", "model", "fix")
 
 
 def claude_code_memory(folder: Path, home: Path, env: dict) -> Path:
@@ -145,6 +146,10 @@ mode = "direct"        # direct: official APIs, tokens from the environment (nev
 [supabase]
 full = false           # true only if your token's project list is every project memory can name
 
+[vercel]
+# team = "team_..."    # the team your projects live in; leave out for your personal account
+full = false           # true only if your VERCEL_TOKEN sees every project and alias of that scope
+
 [model]
 backend = "claude-code"   # the `claude` CLI reads memory: no tools, schema-checked output, one file per call
 name = "opus"
@@ -191,7 +196,8 @@ def run(config: Path, cwd: Path, given: str | None, home: Path | None = None, en
         out(f"aletheia init: could not write a valid config ({e}); nothing written")
         return 1
     if (back.get("memory") != _tilde(found.memory, home) or set(back) != {"memory", "mode", *TABLES}
-            or back["fly"] or back["github"].get("full_owners") or back["supabase"].get("full")):
+            or back["fly"] or back["github"].get("full_owners") or back["supabase"].get("full")
+            or back["vercel"].get("full")):
         out("aletheia init: the config did not read back as written; nothing written")
         return 1
     fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
@@ -217,7 +223,9 @@ def run(config: Path, cwd: Path, given: str | None, home: Path | None = None, en
                               'export FLY_API_TOKEN="$(fly tokens create readonly -o <org> -x 720h)"'),
              "  supabase  " + ("SUPABASE_ACCESS_TOKEN set (it has full account access: consider leaving "
                               "it unset)" if token["supabase"] else
-                              "SUPABASE_ACCESS_TOKEN not set · Supabase claims will be unverifiable")]
+                              "SUPABASE_ACCESS_TOKEN not set · Supabase claims will be unverifiable"),
+             "  vercel    " + ("VERCEL_TOKEN set · set [vercel] team if your projects live in a team" if token["vercel"]
+                              else "VERCEL_TOKEN not set · Vercel claims will be unverifiable")]
     if _unignored_state(cwd):
         lines += ["", "  warning   this folder is a git repository and .aletheia/ (cache, ledger: it holds "
                       "lines of your memory) is not ignored:  echo .aletheia/ >> .gitignore"]

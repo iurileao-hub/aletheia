@@ -58,7 +58,10 @@ def claude_runner(model: str = "opus", effort: str = "high", timeout: int = 900)
                "--model", model, "--effort", effort, "--output-format", "json",
                "--json-schema", json.dumps(schema)]
         try:
-            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+            # The reader gets no service token. It has no tools to use one, but in direct mode the
+            # tokens are in this process's environment, and a child inherits it.
+            env = {k: v for k, v in os.environ.items() if k not in transport.TOKEN_ENV.values()}
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, env=env)
         except FileNotFoundError:
             raise ModelError(f"claude not found at {exe} (install Claude Code, or choose another "
                              "[model] backend)") from None

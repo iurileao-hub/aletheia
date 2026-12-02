@@ -51,6 +51,8 @@ class Context:
     fly_org: str = ""                                          # complete app listing comes from here
     github_full_owners: list[str] = field(default_factory=list)  # token sees every repo of these owners
     supabase_full: bool = False      # the token's project list covers every project memory can name
+    vercel_team: str = ""            # team_... the projects live in ("" = the token's personal scope)
+    vercel_full: bool = False        # the token sees every project and alias of that scope
 
 
 class BadTarget(ValueError):
@@ -121,6 +123,15 @@ def _machines(v: Any) -> dict[str, int]:
     return {k: _int(x) for k, x in v.items()}
 
 
+def _slug(v: Any) -> str:
+    """owner/repo, case-insensitive."""
+    w = _word(v)
+    owner, _, name = w.partition("/")
+    if not owner or not name or "/" in name:
+        raise BadExpected(f"expected owner/repo, got {v!r}")
+    return w
+
+
 SHAPE: dict[str, Callable[[Any], Any]] = {
     "fly.app.exists": _bool, "fly.app.machines": _machines, "fly.app.region": _word,
     "github.repo.exists": _bool, "github.repo.archived": _bool,
@@ -128,6 +139,9 @@ SHAPE: dict[str, Callable[[Any], Any]] = {
     "github.repo.default_branch": lambda v: v.strip() if isinstance(v, str) and v.strip() else _word(v),
     "supabase.project.exists": _bool, "supabase.project.region": _word,
     "supabase.project.status": lambda v: _word(v, ("active", "paused", "starting", "stopping")),
+    "vercel.project.exists": _bool, "vercel.alias.exists": _bool,
+    "vercel.project.git_repo": lambda v: _slug(v),
+    "vercel.project.production_branch": lambda v: v.strip() if isinstance(v, str) and v.strip() else _word(v),
 }
 
 
@@ -151,4 +165,4 @@ def check(claim: Claim, clients: dict[str, Client | NoAccess], ctx: Context | No
         return unverifiable(claim, f"checker error ({type(e).__name__})")
 
 
-from . import fly, github, supabase  # noqa: E402,F401  (register the checkers)
+from . import fly, github, supabase, vercel  # noqa: E402,F401  (register the checkers)

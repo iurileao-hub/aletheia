@@ -39,6 +39,10 @@ KINDS: dict[str, str] = {
     "supabase.project.exists":   "target = project name or ref; expected = true|false",
     "supabase.project.status":   'target = project name or ref; expected = "active"|"paused"',
     "supabase.project.region":   'target = project name or ref; expected = region, e.g. "sa-east-1"',
+    "vercel.project.exists":     "target = project name or prj_ id; expected = true|false",
+    "vercel.project.git_repo":   'target = project name or prj_ id; expected = "owner/repo" it deploys from',
+    "vercel.project.production_branch": "target = project name or prj_ id; expected = branch name",
+    "vercel.alias.exists":       'target = host, e.g. "site.vercel.app" or a custom domain; expected = true|false',
 }
 
 
@@ -83,10 +87,12 @@ Rules:
 - "deleted", "destroyed", "shut down for good" means the matching *.exists with false.
 - GitHub targets must be owner/name. If only the name is given and the owner is unknown,
   use "?/name".
+- A site "at X.vercel.app" or "on Vercel at <domain>" means vercel.alias.exists with that host and
+  true. A Vercel project is named only when the text names it.
 - `line` is the line number shown at the start of the line; `quote` is that line's text, verbatim.
 
 Separately, under "other", list each line that states the CURRENT state of an external service
-or resource the vocabulary does not cover: another service (Vercel, AWS, Cloudflare, a domain
+or resource the vocabulary does not cover: another service (AWS, Cloudflare, a domain
 registrar...) or another fact about a covered one (a Fly secret, a Supabase plan). Each has
 source, line, quote (as above), service (one or two words, e.g. "Vercel") and about (a few
 words). These are not checked; they show what this tool cannot see yet. Same present-state rule.
@@ -234,8 +240,11 @@ class Extractor:
         self.dropped, self.other = [], []
         for s in snapshots:
             if self._key(s) not in self.cache:
-                self.cache[self._key(s)] = self._read(s)   # a failed call raises: nothing cached
+                self.cache[self._key(s)] = self._read(s)   # a failed call raises: that file is not cached
                 sent += 1
+                # Saved after each file: a first read of a large memory takes long, and one failed
+                # call near the end must not throw every answer away. The next run resumes.
+                write_atomic(self.cache_path, json.dumps(self.cache, indent=1, ensure_ascii=False).encode())
         if sent:
             live = {self._key(s) for s in snapshots}      # forget files that changed or left
             self.cache = {k: v for k, v in self.cache.items() if k in live}

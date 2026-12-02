@@ -18,7 +18,7 @@ from .memory import Snapshot, norm, read_dir
 from .safefs import ensure_dir, write_atomic
 from .transport import NoAccess, make_client
 
-PROVIDERS = ("fly", "github", "supabase")
+PROVIDERS = ("fly", "github", "supabase", "vercel")
 MODES = ("direct", "sprite", "fixture")
 
 
@@ -64,7 +64,7 @@ def load_config(path: str | Path | None = None) -> Config:
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{p.name}: not valid TOML ({e})") from None
     root = p.parent
-    tables = {k: _typed(raw, k, dict, {}) for k in ("transport", "fly", "github", "supabase", "model", "fix")}
+    tables = {k: _typed(raw, k, dict, {}) for k in ("transport", "fly", "github", "supabase", "vercel", "model", "fix")}
 
     def rel(v, default):
         q = Path(os.path.expanduser(v or default))
@@ -90,7 +90,9 @@ def load_config(path: str | Path | None = None) -> Config:
         github_owner=_typed(tables["github"], "owner", str, "", "[github] "),
         context=Context(fly_org=_typed(tables["fly"], "org", str, "", "[fly] "),
                         github_full_owners=list(owners),
-                        supabase_full=_typed(tables["supabase"], "full", bool, False, "[supabase] ")),
+                        supabase_full=_typed(tables["supabase"], "full", bool, False, "[supabase] "),
+                        vercel_team=_typed(tables["vercel"], "team", str, "", "[vercel] "),
+                        vercel_full=_typed(tables["vercel"], "full", bool, False, "[vercel] ")),
         model=_typed(m, "name", str, "opus", "[model] "),
         effort=_typed(m, "effort", str, "high", "[model] "),
         model_cfg=dict(m),
