@@ -4,10 +4,11 @@
 
 *ἀλήθεια: truth, literally "what has not fallen into forgetting".*
 
-**Live:** https://aletheia-brjh5.sprites.app checks the demo memory against Fly and GitHub when you visit. The
-Sprite sleeps when idle; right after a wake its network can take a few minutes to come back, so the first
-visit shows the previous result, with its time, while it checks again. **Demo video (2 min):**
-https://youtu.be/NSmnFb4kWgU
+**Demo video (2 min):** https://youtu.be/NSmnFb4kWgU. During Fly.io Hacksgiving (Nov 2026) a live
+instance ran on a Sprite and checked the demo memory against Fly and GitHub on each visit; that Sprite
+has since been retired. To run your own, see [Why it runs on a Sprite](#why-it-runs-on-a-sprite) and
+[Use it on your own memory](#use-it-on-your-own-memory); to try it without any account,
+[Try it offline](#try-it-offline).
 
 A coding agent that works with you for months writes things down: "the API runs on Fly,
 scaled to zero", "the database is the Supabase project `crumb-prod`", "the repo is
